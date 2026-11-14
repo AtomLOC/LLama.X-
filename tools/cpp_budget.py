@@ -4,12 +4,15 @@ source lines.
 
 Counts the port's own source (Rust, Zig, Goose, C/C++). Generated C from the
 Goose compiler, the vendored Goose toolchain, model files and build output are
-excluded - they are not code written for this port.
+excluded - they are not code written for this port. Inside a git work tree only
+tracked files are counted, so unrelated checkouts that share the directory are
+left out.
 
 usage: python tools/cpp_budget.py [--limit 12] [--quiet]
 """
 import argparse
 import os
+import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -40,24 +43,48 @@ SKIP_DIRS = {
 }
 
 
+def source_paths(root):
+    """Every file to count, absolute.
+
+    A git work tree answers this exactly: tracked files are the port, everything
+    else in the directory belongs to somebody else or is build output.
+    """
+    try:
+        listing = subprocess.run(
+            ["git", "-C", root, "ls-files", "-z", "--", "."],
+            capture_output=True,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        listing = None
+    if listing is not None:
+        paths = [os.path.join(root, p) for p in listing.decode("utf-8", "replace").split("\0") if p]
+        paths = [p for p in paths if os.path.isfile(p)]
+        if paths:
+            return paths
+
+    paths = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        paths.extend(os.path.join(dirpath, name) for name in filenames)
+    return paths
+
+
 def count(root):
     totals = {}
     files = {}
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-        for name in filenames:
-            ext = os.path.splitext(name)[1].lower()
-            if ext not in EXTS:
-                continue
-            path = os.path.join(dirpath, name)
-            try:
-                with open(path, "r", encoding="utf-8", errors="replace") as f:
-                    n = sum(1 for _ in f)
-            except OSError:
-                continue
-            lang = EXTS[ext]
-            totals[lang] = totals.get(lang, 0) + n
-            files.setdefault(lang, []).append((os.path.relpath(path, root), n))
+    for path in source_paths(root):
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in EXTS:
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                n = sum(1 for _ in f)
+        except OSError:
+            continue
+        lang = EXTS[ext]
+        totals[lang] = totals.get(lang, 0) + n
+        files.setdefault(lang, []).append((os.path.relpath(path, root), n))
     return totals, files
 
 
