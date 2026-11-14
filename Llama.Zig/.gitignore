@@ -1,0 +1,21 @@
+# build output
+/target
+/crates/*/target
+/build
+/kernels/zig-out
+/kernels/.zig-cache
+kernels/zig-out
+*.lib
+*.dll
+*.exe
+*.pdb
+*.obj
+
+# models are generated or downloaded, never committed
+/models/*.gguf
+
+# vendored Goose toolchain (13 MB, fetched by build.sh on demand)
+/.toolchain
+
+__pycache__/
+*.pyc

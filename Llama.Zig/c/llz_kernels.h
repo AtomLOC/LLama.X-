@@ -1,0 +1,93 @@
+/* Llama.Zig kernel ABI.
+ *
+ * One flat C surface, implemented by the Zig kernels (kernels/src/root.zig)
+ * and consumed by the Rust runtime and by the ABI conformance check in
+ * c/abi_check.c. Keeping the contract in a C header is deliberate: it is the
+ * only C-family code the port is allowed, and it exists to pin the boundary
+ * between the three languages, nothing else.
+ */
+#ifndef LLZ_KERNELS_H
+#define LLZ_KERNELS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Quantized block formats: 32 values, an f16 scale, packed codes. Q4_0 and
+ * Q8_0 are llama.cpp's layouts; Q2_0 and Q3_0 are this project's low-bit
+ * blocks (gguf dtype ids 40 and 41), used mostly as QUF residuals. */
+#define LLZ_BLOCK 32
+#define LLZ_Q4_0_BYTES 18
+#define LLZ_Q8_0_BYTES 34
+#define LLZ_Q2_0_BYTES 10
+#define LLZ_Q3_0_BYTES 14
+
+/* QUF pairs: base + residual block streams. The scheme id and the
+ * bytes-per-block of a pair are all a caller needs to size buffers. */
+#define LLZ_QUF12 0  /* q8_0 base + q4_0 residual */
+#define LLZ_QUF12R 1 /* q4_0 base + q8_0 residual */
+#define LLZ_QUF6 2   /* q4_0 base + q2_0 residual */
+#define LLZ_QUF6R 3  /* q2_0 base + q4_0 residual */
+#define LLZ_QUFL7 4  /* q3_0 base + q4_0 residual */
+#define LLZ_QUFL7R 5 /* q4_0 base + q3_0 residual */
+
+uint32_t llz_kernel_version(void);
+uint32_t llz_kernel_block(void);
+
+void llz_quantize_q8_0(const float *x, uint8_t *out, size_t n);
+void llz_quantize_q4_0(const float *x, uint8_t *out, size_t n);
+void llz_quantize_q2_0(const float *x, uint8_t *out, size_t n);
+void llz_quantize_q3_0(const float *x, uint8_t *out, size_t n);
+void llz_dequantize_q4_0(const uint8_t *src, float *out, size_t n);
+void llz_dequantize_q8_0(const uint8_t *src, float *out, size_t n);
+void llz_dequantize_q2_0(const uint8_t *src, float *out, size_t n);
+void llz_dequantize_q3_0(const uint8_t *src, float *out, size_t n);
+
+/* QUF: split a row into a base stream and a residual stream, and put the two
+ * back together. `base` and `res` need llz_quf_block_bytes(scheme)/2... see
+ * llz_quf_row_bytes. */
+size_t llz_quf_block_bytes(uint32_t scheme);
+size_t llz_quf_row_bytes(uint32_t scheme, size_t n);
+void llz_quf_encode(const float *x, uint8_t *base, uint8_t *res, size_t n, uint32_t scheme);
+void llz_quf_dequantize(const uint8_t *base, const uint8_t *res, float *out, size_t n,
+                        uint32_t scheme);
+
+/* y[n_out] = W[n_out, k] * x, with the weights in their quantized layout and
+ * x already quantized to Q8_0 blocks (llz_quantize_q8_0). */
+void llz_gemv_q4_0(const uint8_t *w, const uint8_t *xq8, float *y, size_t n_out, size_t k);
+void llz_gemv_q8_0(const uint8_t *w, const uint8_t *xq8, float *y, size_t n_out, size_t k);
+void llz_gemv_q2_0(const uint8_t *w, const uint8_t *xq8, float *y, size_t n_out, size_t k);
+void llz_gemv_q3_0(const uint8_t *w, const uint8_t *xq8, float *y, size_t n_out, size_t k);
+/* y = (base + residual) * x, both streams in their QUF layout. */
+void llz_gemv_quf(const uint8_t *base, const uint8_t *res, const uint8_t *xq8, float *y,
+                  size_t n_out, size_t k, uint32_t scheme);
+void llz_gemv_f32(const float *w, const float *x, float *y, size_t n_out, size_t k);
+void llz_gemv_f16(const uint8_t *w, const float *x, float *y, size_t n_out, size_t k);
+
+void llz_rmsnorm(const float *x, const float *w, float *out, size_t n, float eps);
+void llz_softmax(float *x, size_t n);
+void llz_rope_apply(float *q, float *k, size_t n_head, size_t n_kv, size_t head_dim,
+                    const float *cos_tab, const float *sin_tab);
+void llz_silu_mul(float *gate, const float *up, float *out, size_t n);
+void llz_add_inplace(float *dst, const float *src, size_t n);
+void llz_attn_head(const float *q, const float *kc, const float *vc, float *out,
+                   float *scores, size_t n_ctx, size_t kv_stride, size_t head_dim,
+                   size_t head, float scale);
+
+/* Quantized KV cache attention: every cached row is `nblk` Q4_0 blocks with a
+ * matching Q2_0 residual stream (one q6 row of the QUF pair). */
+void llz_attn_head_iquf(const float *q,
+                        const uint8_t *kbase, const uint8_t *vbase,
+                        const uint8_t *kres, const uint8_t *vres, size_t nblk,
+                        float *out, float *scores, size_t n_ctx, size_t head_dim,
+                        size_t head, float scale);
+size_t llz_argmax(const float *x, size_t n);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LLZ_KERNELS_H */

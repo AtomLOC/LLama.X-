@@ -1,0 +1,457 @@
+//! Unit tests for the host-side pieces that do not need a model on disk.
+
+use crate::gguf::{Gguf, Value};
+use crate::json::Json;
+use crate::tensor::{f16_to_f32, f32_to_f16};
+
+#[test]
+fn json_roundtrip() {
+    let src = r#"{"arch":"llama","layers":4,"fused":true,"schedule":["a","b"],"x":-1.5}"#;
+    let v = Json::parse(src).expect("parse");
+    assert_eq!(v.get("arch").and_then(|v| v.as_str()), Some("llama"));
+    assert_eq!(v.get("layers").and_then(|v| v.as_usize()), Some(4));
+    assert_eq!(v.get("fused").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(v.get("schedule").and_then(|v| v.as_arr()).map(|a| a.len()), Some(2));
+    let again = Json::parse(&v.stringify(0)).expect("reparse");
+    assert_eq!(again, v);
+}
+
+#[test]
+fn f16_roundtrip_is_lossless_for_representable_values() {
+    for &v in &[0.0f32, 1.0, -2.5, 0.0625, 1024.0, 65504.0] {
+        let h = f32_to_f16(v);
+        assert_eq!(f16_to_f32(h), v, "value {v}");
+    }
+    // rounding, not truncation
+    let h = f32_to_f16(0.1);
+    assert!((f16_to_f32(h) - 0.1).abs() < 1e-3);
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// `expect_err` would need `Debug` on a struct that owns the whole file image.
+fn parse_err(b: Vec<u8>) -> String {
+    match Gguf::parse(b) {
+        Ok(_) => panic!("expected the parser to reject this image"),
+        Err(e) => e,
+    }
+}
+
+/// A `.quf` image with one Q4_0+Q8_0 weight, and a residual offset the caller
+/// controls so the range check can be exercised.
+fn tiny_quf(res_off: u64) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(b"QUF1");
+    b.extend_from_slice(&1u32.to_le_bytes()); // QUF version
+    b.extend_from_slice(&0u32.to_le_bytes()); // scheme quf12
+    b.extend_from_slice(&1u64.to_le_bytes()); // tensors
+    b.extend_from_slice(&1u64.to_le_bytes()); // kv
+    put_str(&mut b, "general.architecture");
+    b.extend_from_slice(&8u32.to_le_bytes());
+    put_str(&mut b, "llama");
+    put_str(&mut b, "w");
+    b.extend_from_slice(&2u32.to_le_bytes());
+    b.extend_from_slice(&32u64.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.extend_from_slice(&2u32.to_le_bytes()); // q4_0 base
+    b.extend_from_slice(&8u32.to_le_bytes()); // q8_0 residual
+    b.extend_from_slice(&0u64.to_le_bytes());
+    b.extend_from_slice(&res_off.to_le_bytes());
+    while b.len() % 32 != 0 {
+        b.push(0);
+    }
+    b.resize(b.len() + 18 + 34, 0);
+    b
+}
+
+/// Build a minimal but well formed GGUF image in memory.
+fn tiny_gguf() -> Vec<u8> {
+    fn put_str(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    let mut b = Vec::new();
+    b.extend_from_slice(b"GGUF");
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes()); // tensors
+    b.extend_from_slice(&2u64.to_le_bytes()); // kv pairs
+
+    put_str(&mut b, "general.architecture");
+    b.extend_from_slice(&8u32.to_le_bytes());
+    put_str(&mut b, "llama");
+
+    put_str(&mut b, "llama.block_count");
+    b.extend_from_slice(&4u32.to_le_bytes());
+    b.extend_from_slice(&7u32.to_le_bytes());
+
+    put_str(&mut b, "w");
+    b.extend_from_slice(&2u32.to_le_bytes());
+    b.extend_from_slice(&4u64.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes()); // f32
+    b.extend_from_slice(&0u64.to_le_bytes()); // offset
+
+    while b.len() % 32 != 0 {
+        b.push(0);
+    }
+    for v in [1.0f32, 2.0, 3.0, 4.0] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
+#[test]
+fn gguf_header_and_tensor_are_parsed() {
+    let g = Gguf::parse(tiny_gguf()).expect("parse gguf");
+    assert_eq!(g.version, 3);
+    assert_eq!(g.arch(), "llama");
+    assert_eq!(g.u32("llama.block_count"), Some(7));
+    let t = g.tensor("w").expect("tensor w");
+    assert_eq!(t.cols(), 4);
+    assert_eq!(t.rows(), 1);
+    let bytes = g.tensor_bytes(t);
+    let v: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    assert_eq!(v, vec![1.0, 2.0, 3.0, 4.0]);
+    assert!(matches!(g.get("general.architecture"), Some(Value::Str(_))));
+}
+
+/// The reader treats model files as untrusted. A lying count or an offset past
+/// the end must come back as an error, not an allocation or a slice panic.
+#[test]
+fn crafted_headers_are_rejected_without_panicking() {
+    // A tensor count no file of this size could hold.
+    let mut b = Vec::new();
+    b.extend_from_slice(b"GGUF");
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&(1u64 << 60).to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes());
+    assert!(Gguf::parse(b).is_err(), "huge tensor count must be rejected");
+
+    // A metadata array claiming u64::MAX elements from an empty buffer.
+    let mut b = Vec::new();
+    b.extend_from_slice(b"GGUF");
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes());
+    put_str(&mut b, "x");
+    b.extend_from_slice(&9u32.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&u64::MAX.to_le_bytes());
+    let err = parse_err(b);
+    assert!(err.contains("cannot fit"), "unexpected error: {err}");
+
+    // An unknown metadata type used to panic; it must be a clean error now.
+    let mut b = Vec::new();
+    b.extend_from_slice(b"GGUF");
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes());
+    put_str(&mut b, "x");
+    b.extend_from_slice(&99u32.to_le_bytes());
+    assert!(Gguf::parse(b).is_err(), "unknown value type must be rejected");
+
+    // A block format whose columns are not a multiple of 32 cannot be sized.
+    let mut b = Vec::new();
+    b.extend_from_slice(b"GGUF");
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes());
+    put_str(&mut b, "w");
+    b.extend_from_slice(&2u32.to_le_bytes());
+    b.extend_from_slice(&33u64.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.extend_from_slice(&2u32.to_le_bytes()); // q4_0
+    b.extend_from_slice(&0u64.to_le_bytes());
+    let err = parse_err(b);
+    assert!(err.contains("multiple of 32"), "unexpected error: {err}");
+
+    // A metadata key whose declared length runs past the end of the file. The
+    // per-item reads have to be checked, not just the item count.
+    let mut b = Vec::new();
+    b.extend_from_slice(b"GGUF");
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.extend_from_slice(&1_000_000u64.to_le_bytes());
+    b.resize(b.len() + 16, 0);
+    let err = parse_err(b);
+    assert!(err.contains("truncated"), "unexpected error: {err}");
+
+    // A tensor record claiming a million dimensions: the GGUF path needs the
+    // same cap the QUF path has, or the dims loop reads past the file.
+    let mut b = Vec::new();
+    b.extend_from_slice(b"GGUF");
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes());
+    put_str(&mut b, "w");
+    b.extend_from_slice(&1_000_000u32.to_le_bytes());
+    b.resize(b.len() + 32, 0);
+    let err = parse_err(b);
+    assert!(err.contains("dimensions"), "unexpected error: {err}");
+
+    // An array of two f64 elements cannot fit in two remaining bytes even
+    // though it can fit in "some" bytes: the count check must use the real
+    // element width, or the reader walks off the end.
+    let mut b = Vec::new();
+    b.extend_from_slice(b"GGUF");
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes());
+    put_str(&mut b, "x");
+    b.extend_from_slice(&9u32.to_le_bytes());
+    b.extend_from_slice(&12u32.to_le_bytes()); // f64 elements
+    b.extend_from_slice(&2u64.to_le_bytes());
+    b.resize(b.len() + 2, 0);
+    let err = parse_err(b);
+    assert!(err.contains("cannot fit"), "unexpected error: {err}");
+}
+
+fn gguf_with_alignment(a: u32) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(b"GGUF");
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes());
+    put_str(&mut b, "general.alignment");
+    b.extend_from_slice(&4u32.to_le_bytes());
+    b.extend_from_slice(&a.to_le_bytes());
+    b
+}
+
+/// Alignment is a divisor and a shift amount, so only a small power of two may
+/// reach it: zero divides, a huge value overflows the align-up.
+#[test]
+fn alignment_must_be_a_small_power_of_two() {
+    assert!(Gguf::parse(gguf_with_alignment(32)).is_ok());
+    for bad in [0u32, 3, 1 << 20] {
+        let e = parse_err(gguf_with_alignment(bad));
+        assert!(e.contains("power of two"), "alignment {bad} was accepted: {e}");
+    }
+}
+
+/// `open` is the path every command takes, so a bad file has to arrive as a
+/// message the CLI can print — not a panic, which discards the reason and the
+/// exit status.
+#[test]
+fn open_reports_bad_files_instead_of_panicking() {
+    let mut path = std::env::temp_dir();
+    path.push(format!("llz-corrupt-{}.gguf", std::process::id()));
+    let mut b = Vec::new();
+    b.extend_from_slice(b"GGUF");
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&(1u64 << 60).to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes());
+    std::fs::write(&path, &b).unwrap();
+
+    let name = path.to_str().unwrap().to_string();
+    let err = match Gguf::open(&name) {
+        Ok(_) => panic!("a header claiming 2^60 tensors was accepted"),
+        Err(e) => e,
+    };
+    assert!(err.contains("cannot fit"), "unexpected message: {err}");
+    let _ = std::fs::remove_file(&path);
+
+    // A missing file is an error with a reason, not a panic either.
+    match Gguf::open("llz-no-such-model.gguf") {
+        Ok(_) => panic!("a missing file opened"),
+        Err(e) => assert!(!e.is_empty(), "error message should say why"),
+    }
+}
+
+/// Rows are packed by index: the base is reserved for the context while the
+/// residual stream grows only as tokens are written, and a clone copies both.
+#[test]
+fn kv_iquf_reserves_base_and_grows_residuals() {
+    let row = 192; // 6 blocks: one cached K row in smolLM
+    let mut c = crate::model::KvIquf::new(4, row, None);
+    assert_eq!(c.bytes(), 4 * 108, "the base is reserved for the context");
+    c.write(0, &[0.5; 192]);
+    assert_eq!(c.bytes(), 4 * 108 + 60, "the residual follows written rows");
+    c.write(1, &[0.25; 192]);
+    assert_eq!(c.bytes(), 4 * 108 + 120);
+    let d = c.clone();
+    assert_eq!(d.bytes(), c.bytes(), "a clone owns the same rows");
+
+    // A threshold only rejects a row when the base alone is good enough.
+    let mut loose = crate::model::KvIquf::new(1, row, Some(1.0));
+    loose.write(0, &[0.5; 192]); // exactly representable in q4_0
+    assert_eq!(loose.rows_kept(), 0, "a loose threshold must drop the residual");
+    let mut tight = crate::model::KvIquf::new(1, row, Some(0.0));
+    let ramp: Vec<f32> = (0..row).map(|i| i as f32 * 0.1).collect();
+    tight.write(0, &ramp); // q4_0 cannot follow a ramp
+    assert_eq!(tight.rows_kept(), 1, "any nonzero base error keeps the residual");
+}
+
+/// A file that parses but lacks a tensor decode needs must fail with the name
+/// of that tensor, not panic on the first token.
+
+#[test]
+fn missing_tensors_are_named_at_load() {
+    let names = crate::model::required_names(2);
+    assert_eq!(names.len(), 2 + 2 * 9);
+    assert!(names.contains(&"token_embd.weight".to_string()));
+    assert!(names.contains(&"blk.1.ffn_down.weight".to_string()));
+    // output.weight is optional (tied embeddings), so it must not be demanded.
+    assert!(!names.contains(&"output.weight".to_string()));
+
+    let empty: std::collections::HashMap<String, crate::tensor::Tensor> = std::collections::HashMap::new();
+    let err = crate::model::require_tensors(&empty, 1).unwrap_err();
+    assert!(err.contains("missing tensor `token_embd.weight`"), "{err}");
+}
+
+#[test]
+fn quf_container_parses_and_rejects_out_of_range_streams() {
+    let g = Gguf::parse(tiny_quf(18)).expect("valid quf");
+    assert_eq!(g.quf, Some(0));
+    assert_eq!(g.tensors.len(), 2);
+    let base = g.tensor("w.quf.base").expect("base stream");
+    assert_eq!(g.tensor_bytes(base).len(), 18);
+    let res = g.tensor("w.quf.res").expect("residual stream");
+    assert_eq!(g.tensor_bytes(res).len(), 34);
+
+    let err = parse_err(tiny_quf(1 << 40));
+    assert!(err.contains("but the file is"), "unexpected error: {err}");
+}
+
+#[test]
+fn quantized_gemv_matches_dequantized_reference() {
+    use crate::backend::cpu::{quantize_q4_0, Cpu};
+    use crate::tensor::{Tensor, Weight};
+
+    let (rows, cols) = (8usize, 64usize);
+    let mut seed = 99u64;
+    let mut rnd = || {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        ((seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    let w: Vec<f32> = (0..rows * cols).map(|_| rnd()).collect();
+    let x: Vec<f32> = (0..cols).map(|_| rnd()).collect();
+    let t = Tensor { name: "t".into(), rows, cols, w: Weight::Q4_0(quantize_q4_0(&w)) };
+
+    let cpu = Cpu::new(2);
+    let mut y = vec![0.0f32; rows];
+    let mut scratch = vec![0u8; cols / 32 * 34];
+    cpu.gemv(&t, &x, &mut y, &mut scratch);
+
+    // reference: dequantize the stored weights, dot with the same input
+    let mut mag = 0.0f32;
+    for r in 0..rows {
+        let row = t.row_f32(r);
+        let mut acc = 0.0f32;
+        for c in 0..cols {
+            acc += row[c] * x[c];
+            mag += (row[c] * x[c]).abs();
+        }
+        assert!(
+            (y[r] - acc).abs() <= 0.02 * (mag / rows as f32) * cols as f32 + 1e-2,
+            "row {r}: {} vs {acc}",
+            y[r]
+        );
+    }
+}
+
+#[test]
+fn sampler_is_deterministic_and_respects_top_k() {
+    use crate::sampler::Sampler;
+    let mut logits = vec![0.0f32; 16];
+    logits[3] = 5.0;
+    logits[7] = 1.0;
+    let mut s = Sampler::new(0.8, 2, 1.0, 1.0, 42);
+    for _ in 0..32 {
+        let t = s.sample(&mut logits.clone(), &[]);
+        assert!(t == 3 || t == 7, "top-k let {t} through");
+    }
+    let mut greedy = Sampler::new(0.0, 0, 1.0, 1.0, 1);
+    assert_eq!(greedy.sample(&mut logits.clone(), &[]), 3);
+}
+
+/// A QUF pair must reconstruct closer than its base stream alone, and the
+/// base-only path must produce exactly the base format's answer.
+#[test]
+fn quf_pair_refines_its_base_and_base_only_matches_it() {
+    use crate::backend::cpu::{quantize_q4_0, quf_dequant, quf_encode, Cpu};
+    use crate::tensor::{Quf, Tensor, Weight};
+
+    let (rows, cols) = (64usize, 64usize);
+    let mut seed = 7u64;
+    let mut rnd = || {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        ((seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    let w: Vec<f32> = (0..rows * cols).map(|_| rnd()).collect();
+    let x: Vec<f32> = (0..cols).map(|_| rnd()).collect();
+
+    let scheme = Quf::Q12R;
+    let mut base = Vec::new();
+    let mut res = Vec::new();
+    for r in 0..rows {
+        let (b, rr) = quf_encode(&w[r * cols..(r + 1) * cols], scheme);
+        base.extend_from_slice(&b);
+        res.extend_from_slice(&rr);
+    }
+    let t = Tensor {
+        name: "q".into(),
+        rows,
+        cols,
+        w: Weight::Quf { scheme, base: Box::new(Weight::Q4_0(base.clone())), res: Box::new(Weight::Q8_0(res.clone())) },
+    };
+
+    // Pair error versus base-only error on the same weights.
+    let b = quantize_q4_0(&w);
+    let mut back = vec![0.0f32; cols];
+    let mut pair_se = 0.0f64;
+    let mut base_se = 0.0f64;
+    let mut mag = 0.0f64;
+    for r in 0..rows {
+        let row = &w[r * cols..(r + 1) * cols];
+        let bb = &base[r * (cols / 32 * 18)..(r + 1) * (cols / 32 * 18)];
+        let rr = &res[r * (cols / 32 * 34)..(r + 1) * (cols / 32 * 34)];
+        quf_dequant(bb, rr, &mut back, scheme);
+        for i in 0..cols {
+            pair_se += ((back[i] - row[i]) as f64).powi(2);
+            mag += (row[i] as f64).powi(2);
+        }
+        crate::backend::cpu::dequant_q4_0(&b[r * (cols / 32 * 18)..(r + 1) * (cols / 32 * 18)], &mut back);
+        for i in 0..cols {
+            base_se += ((back[i] - row[i]) as f64).powi(2);
+        }
+    }
+    let pair_rel = (pair_se / mag).sqrt();
+    let base_rel = (base_se / mag).sqrt();
+    assert!(pair_rel * 3.0 < base_rel, "pair {pair_rel} vs base {base_rel}");
+
+    // The fused kernel and the base-only path.
+    let cpu = Cpu::new(2);
+    let mut y = vec![0.0f32; rows];
+    let mut scratch = vec![0u8; cols / 32 * 34];
+    cpu.gemv(&t, &x, &mut y, &mut scratch);
+    let mut worst = 0.0f32;
+    for r in 0..rows {
+        let row = t.row_f32(r);
+        let acc: f32 = row.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+        worst = worst.max((y[r] - acc).abs());
+    }
+    assert!(worst < 0.05, "fused gemv off by {worst}");
+
+    let mut cpu_base = Cpu::new(2);
+    cpu_base.quf_base_only = true;
+    let mut yb = vec![0.0f32; rows];
+    cpu_base.gemv(&t, &x, &mut yb, &mut scratch);
+    let t4 = Tensor { name: "b".into(), rows, cols, w: Weight::Q4_0(b.clone()) };
+    let mut y4 = vec![0.0f32; rows];
+    cpu_base.gemv(&t4, &x, &mut y4, &mut scratch);
+    for r in 0..rows {
+        assert!((yb[r] - y4[r]).abs() < 1e-4, "base-only path diverged on row {r}");
+    }
+}

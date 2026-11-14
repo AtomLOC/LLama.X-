@@ -1,0 +1,215 @@
+//! Benchmarks. Every number printed here is measured on the machine that runs
+//! it: kernels versus the scalar reference, the thread scaling, the iGPU
+//! against the CPU on identical weights, and end-to-end tokens/s.
+
+use crate::backend::cpu::{gemv_ref, quantize_q4_0, quf_encode, Cpu};
+use crate::backend::opencl::OpenCl;
+use crate::model::{GenParams, Model, Runner};
+use crate::tensor::{Quf, Tensor, Weight};
+use std::time::Instant;
+
+pub struct KernelRow {
+    pub label: String,
+    pub ms: f64,
+    pub gflops: f64,
+    pub speedup: f64,
+    pub max_err: f32,
+}
+
+fn rng(seed: &mut u64) -> f32 {
+    let mut x = *seed;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *seed = x;
+    let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40;
+    (v as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+}
+
+fn best_of<F: FnMut()>(reps: usize, mut f: F) -> f64 {
+    let mut best = f64::INFINITY;
+    for _ in 0..reps {
+        let t = Instant::now();
+        f();
+        best = best.min(t.elapsed().as_secs_f64());
+    }
+    best
+}
+
+/// QUF12R GEMV: the two-stream pair, one thread and N threads, on the same
+/// matrix shape as the Q4_0 benchmark so bytes/s and ns per block compare
+/// directly. This is the instrument for the pair's kernel cost.
+pub fn quf_kernels_sized(threads: usize, rows: usize, cols: usize) -> Vec<KernelRow> {
+    let mut seed = 0x9e37_79b9u64;
+    let wf: Vec<f32> = (0..rows * cols).map(|_| rng(&mut seed)).collect();
+    let x: Vec<f32> = (0..cols).map(|_| rng(&mut seed)).collect();
+    let (base, res) = quf_encode(&wf, Quf::Q12R);
+    let t = Tensor {
+        name: "bench-quf".into(),
+        rows,
+        cols,
+        w: Weight::Quf {
+            scheme: Quf::Q12R,
+            base: Box::new(Weight::Q4_0(base)),
+            res: Box::new(Weight::Q8_0(res)),
+        },
+    };
+    let flops = 2.0 * (rows as f64) * (cols as f64);
+    let mut y = vec![0.0f32; rows];
+    let mut scratch = vec![0u8; cols / 32 * 34];
+    let cpu1 = Cpu::new(1);
+    let ms1 = best_of(5, || cpu1.gemv(&t, &x, &mut y, &mut scratch)) * 1000.0;
+    let cpun = Cpu::new(threads);
+    let mut yn = vec![0.0f32; rows];
+    let msn = best_of(5, || cpun.gemv(&t, &x, &mut yn, &mut scratch)) * 1000.0;
+    let mut max_err = 0.0f32;
+    for i in 0..rows {
+        max_err = max_err.max((yn[i] - y[i]).abs());
+    }
+    vec![
+        KernelRow {
+            label: "quf12r pair, 1 thread".into(),
+            ms: ms1,
+            gflops: flops / ms1 / 1e6,
+            speedup: 1.0,
+            max_err: 0.0,
+        },
+        KernelRow {
+            label: format!("quf12r pair, {threads} threads"),
+            ms: msn,
+            gflops: flops / msn / 1e6,
+            speedup: ms1 / msn,
+            max_err,
+        },
+    ]
+}
+
+/// Q4_0 GEMV: kernels (1 thread, N threads) versus the scalar reference,
+/// plus the same weights on the iGPU through OpenCL.
+pub fn kernels(threads: usize, with_gpu: bool) -> Vec<KernelRow> {
+    kernels_sized(threads, with_gpu, 4096, 4096)
+}
+
+pub fn kernels_sized(threads: usize, with_gpu: bool, rows: usize, cols: usize) -> Vec<KernelRow> {
+    let mut seed = 0x1234_5678u64;
+    let wf: Vec<f32> = (0..rows * cols).map(|_| rng(&mut seed)).collect();
+    let x: Vec<f32> = (0..cols).map(|_| rng(&mut seed)).collect();
+    let q4 = quantize_q4_0(&wf);
+    let t = Tensor { name: "bench".into(), rows, cols, w: Weight::Q4_0(q4.clone()) };
+
+    let flops = 2.0 * (rows as f64) * (cols as f64);
+    let mut out = Vec::new();
+    let mut y = vec![0.0f32; rows];
+    let mut scratch = vec![0u8; cols / 32 * 34];
+
+    let cpu1 = Cpu::new(1);
+    let ms1 = best_of(5, || cpu1.gemv(&t, &x, &mut y, &mut scratch)) * 1000.0;
+
+    let cpun = Cpu::new(threads);
+    let mut yn = vec![0.0f32; rows];
+    let msn = best_of(5, || cpun.gemv(&t, &x, &mut yn, &mut scratch)) * 1000.0;
+    let mut max_err_par = 0.0f32;
+    for i in 0..rows {
+        max_err_par = max_err_par.max((yn[i] - y[i]).abs());
+    }
+
+    // Reference: dequantize + f32 dot per row over the same matrix, so the
+    // comparison covers identical bytes moved and identical work done.
+    let mut ys = vec![0.0f32; rows];
+    let ms_ref = best_of(2, || gemv_ref(&t, &x, &mut ys)) * 1000.0;
+
+    out.push(KernelRow {
+        label: "scalar reference, same matrix".to_string(),
+        ms: ms_ref,
+        gflops: flops / ms_ref / 1e6,
+        speedup: 1.0,
+        max_err: 0.0,
+    });
+    out.push(KernelRow {
+        label: "zig kernels, 1 thread".into(),
+        ms: ms1,
+        gflops: flops / ms1 / 1e6,
+        speedup: ms_ref / ms1,
+        max_err: 0.0,
+    });
+    out.push(KernelRow {
+        label: format!("zig kernels, {threads} threads"),
+        ms: msn,
+        gflops: flops / msn / 1e6,
+        speedup: ms_ref / msn,
+        max_err: max_err_par,
+    });
+
+    if with_gpu {
+        if let Some(mut cl) = OpenCl::open() {
+            if cl.compiled {
+                let mut yg = vec![0.0f32; rows];
+                let xq = crate::backend::cpu::quantize_q8_0(&x);
+                // warm the weight upload before timing
+                cl.gemv_q4_0(&q4, &xq, &mut yg, cols / 32);
+                let msg = best_of(3, || cl.gemv_q4_0(&q4, &xq, &mut yg, cols / 32)) * 1000.0;
+                let mut max_err = 0.0f32;
+                for i in 0..rows {
+                    max_err = max_err.max((yg[i] - y[i]).abs());
+                }
+                out.push(KernelRow {
+                    label: "intel igpu, opencl q4_0".into(),
+                    ms: msg,
+                    gflops: flops / msg / 1e6,
+                    speedup: ms_ref / msg,
+                    max_err,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub struct ModelBench {
+    pub prefill_tps: f64,
+    pub decode_tps: f64,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub tokens: usize,
+    pub quant: String,
+    pub params: u64,
+    pub threads: usize,
+}
+
+/// The load error is returned, not panicked: a corrupt model is an ordinary
+/// failure of the command, so the CLI prints the reason and exits 1.
+pub fn model_bench(
+    path: &str,
+    threads: usize,
+    n_predict: usize,
+    quf_base_only: bool,
+    kv_iquf: bool,
+) -> Result<ModelBench, String> {
+    let mut model = Model::load(path, threads)?;
+    model.kv_quant = kv_iquf;
+    model.cpu.quf_base_only = quf_base_only;
+    let quant = {
+        let mut q: Vec<String> = model
+            .quant_mix()
+            .iter()
+            .map(|(k, v)| format!("{k}:{v}"))
+            .collect();
+        q.sort();
+        q.join(" ")
+    };
+    let params = model.cfg.params;
+    let mut runner = Runner::new(model, 512);
+    let prompt: Vec<u32> = vec![runner.model.cfg.bos];
+    let gp = GenParams { max_tokens: n_predict, temp: 0.0, top_k: 1, top_p: 1.0, repeat_penalty: 1.0, seed: 7 };
+    let (_, stats) = runner.generate(&prompt, &gp, |_| {});
+    Ok(ModelBench {
+        prefill_tps: stats.prefill_tps(),
+        decode_tps: stats.decode_tps(),
+        prefill_ms: stats.prefill_ms,
+        decode_ms: stats.decode_ms,
+        tokens: stats.decode_tokens,
+        quant,
+        params,
+        threads: runner.threads(),
+    })
+}

@@ -1,0 +1,777 @@
+//! LLaMA-family graph: GGUF weight loading, incremental decode with a KV
+//! cache, and the per-token forward pass. All numeric work is delegated to the
+//! Zig kernels (CPU) or the OpenCL kernels (iGPU) through `backend`.
+
+use crate::backend::cpu::{dequant_kind, quf_encode_into, Cpu};
+use crate::gguf::{DType, Gguf};
+use crate::quf::{BASE_SUFFIX, RES_SUFFIX};
+use crate::tensor::{Quf, Tensor, Weight};
+use crate::tokenizer::Tokenizer;
+use std::collections::HashMap;
+use std::time::Instant;
+
+pub struct Config {
+    pub arch: String,
+    pub name: String,
+    pub n_layer: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub n_embd: usize,
+    pub n_ff: usize,
+    pub n_ctx_train: usize,
+    pub vocab: usize,
+    pub head_dim: usize,
+    pub rope_theta: f32,
+    pub eps: f32,
+    pub file_bytes: u64,
+    pub params: u64,
+    pub dtype: DType,
+    pub bos: u32,
+    pub eos: u32,
+}
+
+impl Config {
+    pub fn from_gguf(g: &Gguf) -> Result<Config, String> {
+        let arch = g.arch().to_string();
+        let key = |k: &str| format!("{arch}.{k}");
+        let u = |k: &str| g.u32(&key(k));
+        let n_layer = u("block_count").ok_or("GGUF missing block_count")? as usize;
+        let n_head = u("attention.head_count").ok_or("GGUF missing attention.head_count")? as usize;
+        let n_head_kv = u("attention.head_count_kv").unwrap_or(n_head as u32) as usize;
+        let n_embd = u("embedding_length").ok_or("GGUF missing embedding_length")? as usize;
+        let n_ff = u("feed_forward_length").unwrap_or((n_embd * 4) as u32) as usize;
+        let n_ctx_train = u("context_length").unwrap_or(2048) as usize;
+        let head_dim = u("attention.key_length").map(|v| v as usize).unwrap_or(n_embd / n_head);
+        let rope_theta = g.f32(&key("rope.freq_base")).unwrap_or(10000.0);
+        let eps = g.f32(&key("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5);
+        let vocab = g
+            .tensor("token_embd.weight")
+            .map(|t| t.rows())
+            .or_else(|| g.get("tokenizer.ggml.tokens").and_then(|v| v.as_array()).map(|a| a.len()))
+            .unwrap_or(0);
+
+        let mut params: u64 = 0;
+        let mut bytes: u64 = 0;
+        for t in &g.tensors {
+            // A QUF pair stores the same weights twice; count the base stream.
+            if t.name.ends_with(RES_SUFFIX) {
+                continue;
+            }
+            params += t.dims.iter().product::<u64>();
+            bytes += (t.dtype.row_bytes(t.cols()) * t.rows()) as u64;
+        }
+        let first = g.tensors.first().map(|t| t.dtype).unwrap_or(DType::F32);
+        let dtype = g
+            .tensors
+            .iter()
+            .find(|t| t.name.starts_with("blk.0.attn_q.weight"))
+            .map(|t| t.dtype)
+            .unwrap_or(first);
+
+        Ok(Config {
+            arch,
+            name: g.str("general.name").unwrap_or("unnamed").to_string(),
+            n_layer,
+            n_head,
+            n_head_kv,
+            n_embd,
+            n_ff,
+            n_ctx_train,
+            vocab,
+            head_dim,
+            rope_theta,
+            eps,
+            file_bytes: g.bytes.len() as u64,
+            params,
+            dtype,
+            bos: g.u32("tokenizer.ggml.bos_token_id").unwrap_or(1),
+            eos: g
+                .u32("tokenizer.ggml.eos_token_id")
+                .or_else(|| g.u32("tokenizer.ggml.eot_token_id"))
+                .unwrap_or(2),
+        })
+    }
+}
+
+pub struct Model {
+    pub cfg: Config,
+    pub tensors: HashMap<String, Tensor>,
+    pub tok: Tokenizer,
+    /// CLI switch: keep the KV cache as IQUF pairs instead of f32 rows.
+    pub kv_quant: bool,
+    /// Quantized KV cache only: keep a K row's residual when the base alone is
+    /// off by more than this relative RMS error. 0.0 keeps every residual.
+    /// K rows carry the outliers, so 0.09 is about the limit before perplexity
+    /// moves.
+    pub kv_keep_k: f32,
+    /// Same for V rows. They quantize far better than K (at 0.10 only 28% still
+    /// needed a residual), so they tolerate a higher threshold.
+    pub kv_keep_v: f32,
+    pub cpu: Cpu,
+}
+
+/// Tensor names decode fetches unconditionally. `output.weight` is deliberately
+/// absent: a tied-embedding model legitimately uses `token_embd.weight`.
+pub(crate) fn required_names(n_layer: usize) -> Vec<String> {
+    const PER_LAYER: [&str; 9] = [
+        "attn_norm",
+        "attn_q",
+        "attn_k",
+        "attn_v",
+        "attn_output",
+        "ffn_norm",
+        "ffn_gate",
+        "ffn_up",
+        "ffn_down",
+    ];
+    let mut want = vec!["token_embd.weight".to_string(), "output_norm.weight".to_string()];
+    for l in 0..n_layer {
+        for n in PER_LAYER {
+            want.push(format!("blk.{l}.{n}.weight"));
+        }
+    }
+    want
+}
+
+/// A file can parse and still be missing a tensor decode needs. Catch it here,
+/// where it is a message the CLI prints, instead of panicking on the first token.
+pub(crate) fn require_tensors(
+    tensors: &HashMap<String, Tensor>,
+    n_layer: usize,
+) -> Result<(), String> {
+    for name in required_names(n_layer) {
+        if !tensors.contains_key(&name) {
+            return Err(format!("model is missing tensor `{name}`"));
+        }
+    }
+    Ok(())
+}
+
+impl Model {
+    pub fn load(path: &str, threads: usize) -> Result<Model, String> {
+        let g = Gguf::open(path).map_err(|e| format!("{path}: {e}"))?;
+        let cfg = Config::from_gguf(&g)?;
+        if cfg.arch != "llama" && cfg.arch != "llama3" && !cfg.arch.starts_with("llama") {
+            return Err(format!(
+                "architecture `{}` is not implemented yet (this build runs llama-family GGUF)",
+                cfg.arch
+            ));
+        }
+        let mut tensors = HashMap::new();
+        let is_quf = g.tensors.iter().any(|t| t.name.ends_with(BASE_SUFFIX));
+        if is_quf {
+            for info in &g.tensors {
+                if info.name.ends_with(RES_SUFFIX) {
+                    // Paired with its base stream below.
+                    continue;
+                }
+                let Some(stem) = info.name.strip_suffix(BASE_SUFFIX) else {
+                    // Norms and auxiliary tables are stored once, as-is.
+                    if info.name.ends_with("rope_freqs.weight") {
+                        continue;
+                    }
+                    let t = Tensor::load(&g, info)?;
+                    tensors.insert(info.name.clone(), t);
+                    continue;
+                };
+                let res_name = format!("{stem}{RES_SUFFIX}");
+                let res_info = g.tensor(&res_name).ok_or_else(|| {
+                    format!("QUF tensor `{stem}` has no residual stream `{res_name}`")
+                })?;
+                let b = Tensor::load(&g, info)?;
+                let r = Tensor::load(&g, res_info)?;
+                let scheme = Quf::from_pair(b.w.dtype(), r.w.dtype()).ok_or_else(|| {
+                    format!(
+                        "`{stem}`: {} + {} is not a QUF pair",
+                        b.w.dtype().name(),
+                        r.w.dtype().name()
+                    )
+                })?;
+                if (b.rows, b.cols) != (r.rows, r.cols) {
+                    return Err(format!("`{stem}`: base and residual shapes differ"));
+                }
+                tensors.insert(
+                    stem.to_string(),
+                    Tensor {
+                        name: stem.to_string(),
+                        rows: b.rows,
+                        cols: b.cols,
+                        w: Weight::Quf { scheme, base: Box::new(b.w), res: Box::new(r.w) },
+                    },
+                );
+            }
+        } else {
+            for info in &g.tensors {
+                // rope frequency tables and other auxiliary tensors are not needed
+                if info.name.ends_with("rope_freqs.weight") {
+                    continue;
+                }
+                let t = Tensor::load(&g, info)?;
+                tensors.insert(info.name.clone(), t);
+            }
+        }
+        require_tensors(&tensors, cfg.n_layer)?;
+        let tok = Tokenizer::from_gguf(&g)?;
+        Ok(Model {
+            cfg,
+            tensors,
+            tok,
+            cpu: Cpu::new(threads),
+            kv_quant: false,
+            kv_keep_k: 0.09,
+            kv_keep_v: 0.12,
+        })
+    }
+
+    pub fn tensor(&self, name: &str) -> &Tensor {
+        self.tensors
+            .get(name)
+            .unwrap_or_else(|| panic!("model is missing tensor `{name}`"))
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    pub fn quant_mix(&self) -> HashMap<&'static str, usize> {
+        let mut m: HashMap<&'static str, usize> = HashMap::new();
+        for t in self.tensors.values() {
+            *m.entry(t.w.name()).or_insert(0) += 1;
+        }
+        m
+    }
+}
+
+pub struct Scratch {
+    pub x: Vec<f32>,
+    xn: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn: Vec<f32>,
+    proj: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    ff: Vec<f32>,
+    pub logits: Vec<f32>,
+    q8: Vec<u8>,
+    scores: Vec<f32>,
+    tok_emb: Vec<f32>,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Stats {
+    pub prefill_tokens: usize,
+    pub prefill_ms: f64,
+    pub decode_tokens: usize,
+    pub decode_ms: f64,
+}
+
+impl Stats {
+    pub fn decode_tps(&self) -> f64 {
+        if self.decode_ms <= 0.0 {
+            0.0
+        } else {
+            self.decode_tokens as f64 / (self.decode_ms / 1000.0)
+        }
+    }
+    pub fn prefill_tps(&self) -> f64 {
+        if self.prefill_ms <= 0.0 {
+            0.0
+        } else {
+            self.prefill_tokens as f64 / (self.prefill_ms / 1000.0)
+        }
+    }
+}
+
+/// Cache size for the CLI to print: packed bytes against the f32 cache they
+/// replace, plus what the residual policy did.
+pub struct KvReport {
+    /// Rows the context reserves, and rows actually written.
+    pub alloc_rows: usize,
+    pub used_rows: usize,
+    pub bytes: usize,
+    pub f32_bytes: usize,
+    /// Bytes at full fill, i.e. every reserved row packed at the row layout's
+    /// size. The live `bytes` is smaller only because rows are still empty.
+    pub full_bytes: usize,
+    /// Full-fill bytes if the rows the policy rejected actually dropped their
+    /// residual storage, which the current layout does not do yet.
+    pub sparse_bytes: usize,
+    pub written: usize,
+    pub kept: usize,
+    pub kept_k: usize,
+    pub kept_v: usize,
+    /// Bytes currently held by residual streams; the rows the policy rejected
+    /// are the part a sparse layout could drop.
+    pub res_bytes: usize,
+    /// Base-only relative error per row, in 1% bins up to 40%.
+    pub hist: [u32; 40],
+}
+
+/// Quantized KV cache: one Q4_0 row per token with a matching Q2_0 residual
+/// stream, the same q6 pair the weight path uses. Both streams are packed and
+/// indexed by row number, so there is no per-row allocation, pointer table or
+/// lookaside to get wrong; the residual stream grows with the tokens written
+/// rather than reserving the whole context up front.
+#[derive(Clone)]
+pub struct KvIquf {
+    base: Vec<u8>,
+    res: Vec<u8>,
+    /// Q4_0 bytes per row, all heads.
+    base_stride: usize,
+    /// Q2_0 bytes per row, all heads.
+    res_stride: usize,
+    /// `None` keeps every residual; `Some(err)` keeps it only when the base
+    /// alone misses the row by more than `err` relative RMS error.
+    keep_rel_err: Option<f32>,
+    /// Base-only relative error per written row, in 1% bins to 40%.
+    hist: [u32; 40],
+    written: usize,
+    kept: usize,
+    /// Dequantize target for the base-only check; sized once per cache.
+    scratch: Vec<f32>,
+}
+
+impl KvIquf {
+    pub(crate) fn new(n_ctx: usize, row_f32: usize, keep_rel_err: Option<f32>) -> KvIquf {
+        let base_stride = DType::Q4_0.row_bytes(row_f32);
+        KvIquf {
+            base: vec![0u8; n_ctx * base_stride],
+            res: Vec::new(),
+            base_stride,
+            res_stride: DType::Q2_0.row_bytes(row_f32),
+            keep_rel_err,
+            hist: [0; 40],
+            written: 0,
+            kept: 0,
+            scratch: vec![0.0; row_f32],
+        }
+    }
+
+    /// Pack one token's row straight into the cache: no scratch buffer, no copy.
+    pub(crate) fn write(&mut self, pos: usize, src: &[f32]) {
+        let bo = pos * self.base_stride;
+        let ro = pos * self.res_stride;
+        if self.res.len() < ro + self.res_stride {
+            self.res.resize(ro + self.res_stride, 0);
+        }
+        quf_encode_into(
+            src,
+            &mut self.base[bo..bo + self.base_stride],
+            &mut self.res[ro..ro + self.res_stride],
+            Quf::Q6,
+        );
+
+        self.written += 1;
+        let Some(thr) = self.keep_rel_err else {
+            self.kept += 1;
+            return;
+        };
+        let err = self.base_only_rel_err(bo, src);
+        self.hist[((err * 100.0) as usize).min(39)] += 1;
+        if err > thr {
+            self.kept += 1;
+        } else {
+            // The base alone is close enough: a zero residual reconstructs it.
+            self.res[ro..ro + self.res_stride].fill(0);
+        }
+    }
+
+    /// Relative RMS error of the base stream alone against the row it stored.
+    fn base_only_rel_err(&mut self, bo: usize, src: &[f32]) -> f32 {
+        let back = &mut self.scratch;
+        dequant_kind(&self.base[bo..bo + self.base_stride], back, DType::Q4_0);
+        let (mut sq, mut energy) = (0.0f64, 0.0f64);
+        for i in 0..src.len() {
+            let e = (src[i] - back[i]) as f64;
+            sq += e * e;
+            energy += (src[i] as f64) * (src[i] as f64);
+        }
+        (sq / energy.max(1e-12)).sqrt() as f32
+    }
+
+    /// Bytes this cache holds: the base rows plus the residuals written so far.
+    pub(crate) fn bytes(&self) -> usize {
+        self.base.len() + self.res.len()
+    }
+
+    /// Bytes held by residuals, one row per token written.
+    pub(crate) fn res_bytes(&self) -> usize {
+        self.res.len()
+    }
+
+    /// Bytes of one cached row: base stream and residual stream.
+    pub(crate) fn strides(&self) -> (usize, usize) {
+        (self.base_stride, self.res_stride)
+    }
+
+    pub(crate) fn rows_written(&self) -> usize {
+        self.written
+    }
+
+    pub(crate) fn rows_kept(&self) -> usize {
+        self.kept
+    }
+
+    pub(crate) fn err_hist(&self) -> &[u32; 40] {
+        &self.hist
+    }
+}
+
+pub struct Runner {
+    pub model: Model,
+    pub plan: crate::backend::Plan,
+    pub n_ctx: usize,
+    pub pos: usize,
+    kv_k: Vec<Vec<f32>>,
+    kv_v: Vec<Vec<f32>>,
+    kvq_k: Vec<KvIquf>,
+    kvq_v: Vec<KvIquf>,
+    kv_iquf: bool,
+    pub s: Scratch,
+    kv_stride: usize,
+    rope_cos: Vec<f32>,
+    rope_sin: Vec<f32>,
+}
+
+#[derive(Clone, Copy)]
+pub struct GenParams {
+    pub max_tokens: usize,
+    pub temp: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub repeat_penalty: f32,
+    pub seed: u64,
+}
+
+impl Default for GenParams {
+    fn default() -> Self {
+        GenParams { max_tokens: 64, temp: 0.8, top_k: 40, top_p: 0.95, repeat_penalty: 1.1, seed: 1234 }
+    }
+}
+
+impl Runner {
+    pub fn new(model: Model, n_ctx: usize) -> Runner {
+        let n_layer = model.cfg.n_layer;
+        let n_head = model.cfg.n_head;
+        let n_kv = model.cfg.n_head_kv;
+        let n_embd = model.cfg.n_embd;
+        let ff = model.cfg.n_ff;
+        let vocab = model.cfg.vocab;
+        let head_dim = model.cfg.head_dim;
+        let kv_stride = n_kv * head_dim;
+        let n_ctx = n_ctx.min(model.cfg.n_ctx_train.max(64));
+        let kv_len = n_ctx * kv_stride;
+        let s = Scratch {
+            x: vec![0.0; n_embd],
+            xn: vec![0.0; n_embd],
+            q: vec![0.0; n_head * head_dim],
+            k: vec![0.0; n_kv * head_dim],
+            v: vec![0.0; n_kv * head_dim],
+            attn: vec![0.0; n_head * head_dim],
+            proj: vec![0.0; n_embd],
+            gate: vec![0.0; ff],
+            up: vec![0.0; ff],
+            ff: vec![0.0; ff],
+            logits: vec![0.0; vocab],
+            q8: vec![0u8; n_embd.max(ff).max(n_head * head_dim) / 32 * 34 + 64],
+            scores: vec![0.0; n_ctx],
+            tok_emb: vec![0.0; n_embd],
+        };
+        // One cos/sin table for the whole context: the kernel only reads it.
+        let half = head_dim / 2;
+        let mut rope_cos = vec![0.0f32; n_ctx * half];
+        let mut rope_sin = vec![0.0f32; n_ctx * half];
+        let theta = model.cfg.rope_theta;
+        for p in 0..n_ctx {
+            for i in 0..half {
+                let exponent = 2.0 * i as f32 / head_dim as f32;
+                let freq = 1.0 / theta.powf(exponent);
+                let angle = p as f32 * freq;
+                rope_cos[p * half + i] = angle.cos();
+                rope_sin[p * half + i] = angle.sin();
+            }
+        }
+        let plan = crate::backend::Plan::fallback(model.cpu.threads(), "cpu");
+        let model_quant = model.kv_quant;
+        let keep_k = if model.kv_keep_k > 0.0 { Some(model.kv_keep_k) } else { None };
+        let keep_v = if model.kv_keep_v > 0.0 { Some(model.kv_keep_v) } else { None };
+        Runner {
+            model,
+            plan,
+            n_ctx,
+            pos: 0,
+            kv_iquf: model_quant,
+            kv_k: if model_quant { Vec::new() } else { vec![vec![0.0; kv_len]; n_layer] },
+            kv_v: if model_quant { Vec::new() } else { vec![vec![0.0; kv_len]; n_layer] },
+            kvq_k: if model_quant { vec![KvIquf::new(n_ctx, kv_stride, keep_k); n_layer] } else { Vec::new() },
+            kvq_v: if model_quant { vec![KvIquf::new(n_ctx, kv_stride, keep_v); n_layer] } else { Vec::new() },
+            s,
+            kv_stride,
+            rope_cos,
+            rope_sin,
+        }
+    }
+
+    /// Packed cache bytes against the f32 cache they replace. `None` when the
+    /// cache is not quantized.
+    pub fn kv_iquf_report(&self) -> Option<KvReport> {
+        if !self.kv_iquf {
+            return None;
+        }
+        let mut bytes = 0;
+        let mut res_bytes = 0;
+        let mut written = 0;
+        let mut kept = 0;
+        let mut kept_k = 0;
+        let mut kept_v = 0;
+        let mut hist = [0u32; 40];
+        for c in self.kvq_k.iter().chain(self.kvq_v.iter()) {
+            bytes += c.bytes();
+            res_bytes += c.res_bytes();
+            written += c.rows_written();
+            kept += c.rows_kept();
+            for (bin, n) in c.err_hist().iter().enumerate() {
+                hist[bin] += n;
+            }
+        }
+        for c in self.kvq_k.iter() {
+            kept_k += c.rows_kept();
+        }
+        for c in self.kvq_v.iter() {
+            kept_v += c.rows_kept();
+        }
+        let f32_bytes = 2 * self.model.cfg.n_layer * self.n_ctx * self.kv_stride * 4;
+        let (bstride, rstride) = self.kvq_k.first().map(KvIquf::strides).unwrap_or((0, 0));
+        let rows = 2 * self.model.cfg.n_layer * self.n_ctx;
+        let full_bytes = rows * (bstride + rstride);
+        // What full fill would cost if rejected residuals dropped their bytes:
+        // the base for every row plus residuals for the pooled kept fraction.
+        let res_full = res_bytes * self.n_ctx / self.pos.max(1);
+        let sparse_bytes = rows * bstride + res_full * kept / written.max(1);
+        Some(KvReport {
+            alloc_rows: self.n_ctx,
+            used_rows: self.pos.min(self.n_ctx),
+            bytes,
+            f32_bytes,
+            full_bytes,
+            sparse_bytes,
+            written,
+            kept,
+            kept_k,
+            kept_v,
+            res_bytes,
+            hist,
+        })
+    }
+
+    /// Apply an execution plan emitted by the Goose plan compiler.
+    pub fn set_plan(&mut self, plan: crate::backend::Plan) {
+        self.plan = plan;
+    }
+
+    pub fn reset(&mut self) {
+        self.pos = 0;
+    }
+
+    pub fn threads(&self) -> usize {
+        self.model.cpu.threads()
+    }
+
+    fn embed(&mut self, token: u32) {
+        let n_embd = self.model.cfg.n_embd;
+        let t = self.model.tensor("token_embd.weight");
+        if token as usize >= t.rows {
+            panic!("token {token} outside vocabulary ({})", t.rows);
+        }
+        t.row_into(token as usize, &mut self.s.tok_emb);
+        self.s.x.copy_from_slice(&self.s.tok_emb[..n_embd]);
+    }
+
+    /// One token through the whole network, updating the KV cache at `pos`.
+    pub fn forward(&mut self, token: u32, want_logits: bool) {
+        let cfg = &self.model.cfg;
+        let n_embd = cfg.n_embd;
+        let n_head = cfg.n_head;
+        let n_kv = cfg.n_head_kv;
+        let hd = cfg.head_dim;
+        let eps = cfg.eps;
+        let pos = self.pos;
+        assert!(pos < self.n_ctx, "context of {} tokens exhausted", self.n_ctx);
+
+        self.embed(token);
+
+        let scale = 1.0 / (hd as f32).sqrt();
+        // Plan flags decide whether q/k/v and gate/up share one activation
+        // quantization pass instead of re-quantizing per matrix.
+        let fused_qkv = self.plan.fused_qkv;
+        let fused_swiglu = self.plan.fused_swiglu;
+        // Scoped so the immutable borrow of the tensors ends before sampling.
+        {
+            let Model { tensors, cpu, cfg, .. } = &self.model;
+            let s = &mut self.s;
+            let get = |name: &str| -> &Tensor {
+                tensors
+                    .get(name)
+                    .unwrap_or_else(|| panic!("model is missing tensor `{name}`"))
+            };
+            for l in 0..cfg.n_layer {
+                let p = |n: &str| format!("blk.{l}.{n}");
+                let qw = get(&p("attn_q.weight"));
+                let kw = get(&p("attn_k.weight"));
+                let vw = get(&p("attn_v.weight"));
+                cpu.rmsnorm(&s.x, &get(&p("attn_norm.weight")).row_f32(0), &mut s.xn, eps);
+                if fused_qkv && cpu.is_quantized(qw) && cpu.is_quantized(kw) && cpu.is_quantized(vw) {
+                    cpu.quantize_act(&s.xn, &mut s.q8);
+                    cpu.gemv_prepared(qw, &s.q8, &mut s.q);
+                    cpu.gemv_prepared(kw, &s.q8, &mut s.k);
+                    cpu.gemv_prepared(vw, &s.q8, &mut s.v);
+                } else {
+                    cpu.gemv(qw, &s.xn, &mut s.q, &mut s.q8);
+                    cpu.gemv(kw, &s.xn, &mut s.k, &mut s.q8);
+                    cpu.gemv(vw, &s.xn, &mut s.v, &mut s.q8);
+                }
+                let half = hd / 2;
+                let r0 = pos * half;
+                cpu.rope_apply(
+                    &mut s.q,
+                    &mut s.k,
+                    n_head,
+                    n_kv,
+                    hd,
+                    &self.rope_cos[r0..r0 + half],
+                    &self.rope_sin[r0..r0 + half],
+                );
+
+                if self.kv_iquf {
+                    self.kvq_k[l].write(pos, &s.k[..n_kv * hd]);
+                    self.kvq_v[l].write(pos, &s.v[..n_kv * hd]);
+                } else {
+                    let kc = &mut self.kv_k[l];
+                    let vc = &mut self.kv_v[l];
+                    let off = pos * self.kv_stride;
+                    kc[off..off + n_kv * hd].copy_from_slice(&s.k[..n_kv * hd]);
+                    vc[off..off + n_kv * hd].copy_from_slice(&s.v[..n_kv * hd]);
+                }
+
+                let n_ctx_now = pos + 1;
+                for h in 0..n_head {
+                    let kvh = h * n_kv / n_head;
+                    if self.kv_iquf {
+                        cpu.attn_head_iquf(
+                            &s.q[h * hd..(h + 1) * hd],
+                            &self.kvq_k[l].base,
+                            &self.kvq_v[l].base,
+                            &self.kvq_k[l].res,
+                            &self.kvq_v[l].res,
+                            self.kv_stride / 32,
+                            &mut s.attn[h * hd..(h + 1) * hd],
+                            &mut s.scores,
+                            n_ctx_now,
+                            hd,
+                            kvh,
+                            scale,
+                        );
+                    } else {
+                        cpu.attn_head(
+                            &s.q[h * hd..(h + 1) * hd],
+                            &self.kv_k[l],
+                            &self.kv_v[l],
+                            &mut s.attn[h * hd..(h + 1) * hd],
+                            &mut s.scores,
+                            n_ctx_now,
+                            self.kv_stride,
+                            hd,
+                            kvh,
+                            scale,
+                        );
+                    }
+                }
+                cpu.gemv(get(&p("attn_output.weight")), &s.attn, &mut s.proj, &mut s.q8);
+                cpu.add_inplace(&mut s.x, &s.proj);
+
+                let gw = get(&p("ffn_gate.weight"));
+                let uw = get(&p("ffn_up.weight"));
+                cpu.rmsnorm(&s.x, &get(&p("ffn_norm.weight")).row_f32(0), &mut s.xn, eps);
+                if fused_swiglu && cpu.is_quantized(gw) && cpu.is_quantized(uw) {
+                    cpu.quantize_act(&s.xn, &mut s.q8);
+                    cpu.gemv_prepared(gw, &s.q8, &mut s.gate);
+                    cpu.gemv_prepared(uw, &s.q8, &mut s.up);
+                } else {
+                    cpu.gemv(gw, &s.xn, &mut s.gate, &mut s.q8);
+                    cpu.gemv(uw, &s.xn, &mut s.up, &mut s.q8);
+                }
+                cpu.silu_mul(&mut s.gate, &s.up, &mut s.ff);
+                cpu.gemv(get(&p("ffn_down.weight")), &s.ff, &mut s.proj, &mut s.q8);
+                cpu.add_inplace(&mut s.x, &s.proj);
+            }
+            cpu.rmsnorm(&s.x, &get("output_norm.weight").row_f32(0), &mut s.xn, eps);
+            if want_logits {
+                let out = if tensors.contains_key("output.weight") {
+                    get("output.weight")
+                } else {
+                    get("token_embd.weight")
+                };
+                cpu.gemv(out, &s.xn, &mut s.logits, &mut s.q8);
+            }
+        }
+        self.pos += 1;
+        let _ = n_embd;
+    }
+
+    pub fn generate(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        mut on_token: impl FnMut(u32),
+    ) -> (Vec<u32>, Stats) {
+        let mut stats = Stats::default();
+        let mut sampler = crate::sampler::Sampler::new(
+            params.temp,
+            params.top_k,
+            params.top_p,
+            params.repeat_penalty,
+            params.seed,
+        );
+        self.reset();
+        let t0 = Instant::now();
+        if prompt.is_empty() {
+            return (Vec::new(), stats);
+        }
+        for (i, &t) in prompt.iter().enumerate() {
+            self.forward(t, i + 1 == prompt.len());
+        }
+        stats.prefill_tokens = prompt.len();
+        stats.prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut out = Vec::new();
+        let mut recent = prompt.to_vec();
+        let start = Instant::now();
+        let mut next = sampler.sample(&mut self.s.logits, &recent);
+        for step in 0..params.max_tokens {
+            if self.model.tok.is_eog(next) {
+                break;
+            }
+            out.push(next);
+            on_token(next);
+            recent.push(next);
+            if step + 1 == params.max_tokens {
+                break;
+            }
+            if self.pos + 1 >= self.n_ctx {
+                break;
+            }
+            self.forward(next, true);
+            next = sampler.sample(&mut self.s.logits, &recent);
+        }
+        stats.decode_tokens = out.len();
+        stats.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+        (out, stats)
+    }
+
+    /// Mean logit magnitude of the last forward pass, used by the tests.
+    pub fn logit_checksum(&self) -> f64 {
+        self.s.logits.iter().map(|v| *v as f64).sum::<f64>() / self.s.logits.len().max(1) as f64
+    }
+}

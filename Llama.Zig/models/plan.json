@@ -1,0 +1,21 @@
+{
+  "generator": "goose",
+"arch": "llama",
+  "kernel": "q4_0_q8_0",
+  "layers": 4,
+  "heads": 4,
+  "heads_kv": 2,
+  "embd": 128,
+  "ffn": 352,
+  "ctx": 512,
+  "rope_theta": 10000,
+  "elements": 779648,
+  "threads": 6,
+  "device": "cpu",
+  "fused_qkv": true,
+  "fused_swiglu": true,
+  "prefetch": true,
+  "tensor_mix": {"q4_0": 38, "q8_0": 0, "f16": 0, "f32": 0, "other": 0},
+  "ops_per_layer": 16,
+  "schedule": ["rmsnorm_attn", "gemv_q", "gemv_k", "gemv_v", "rope", "attn_scores", "attn_softmax", "attn_mix", "gemv_out", "residual", "rmsnorm_ffn", "gemv_gate", "gemv_up", "silu_mul", "gemv_down", "residual_ffn"]
+}

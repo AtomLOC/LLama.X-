@@ -1,0 +1,274 @@
+# Llama.Zig
+
+A llama.cpp-compatible inference runtime for Intel CPUs, iGPUs and NPUs, written
+in **Rust**, **Zig** and **Goose** — with C held to the ABI boundary (3.5% of
+the source, under the 12% cap).
+
+It loads real GGUF models, runs the LLaMA graph with a KV cache, and generates
+text. The hot loops are Zig kernels with an AVX2/FMA x86-64-v3 baseline; the
+host (GGUF, tokenizer, graph, scheduling) is Rust with no third-party crates;
+the execution-plan compiler is written in Goose and runs on Goose's own
+compiler/runtime (JIT `goose run`, or AOT with `goose build`).
+
+## Verified on this machine
+
+Intel Core 7 350 (6 cores, AVX2 + FMA + F16C), Intel Xe2 iGPU, Intel NPU, Windows.
+
+**End to end, real GGUFs**
+
+| model | quant | decode |
+|---|---|---|
+| SmolLM-135M (134.5M params, 30L/9H/3KV) | Q8_0, 138 MiB | **54–70 tok/s** |
+| stories260K (0.29M params) | F32 | ~29,000 tok/s |
+| tiny test model (0.78M params, generated) | Q4_0 | ~13,000 tok/s |
+
+SmolLM-135M answered `The capital of France is` → `Paris.` — real inference, not
+a synthetic smoke test.
+
+**Q4_0 GEMV, 16384x4096 (67 MMAC, 36 MiB of weights)**
+
+| path | ms | GFLOPS | vs scalar |
+|---|---|---|---|
+| scalar reference (dequantize + f32 dot) | 36.3 | 3.7 | 1.00x |
+| Zig kernels, 1 thread | 4.4 | 30.3 | 8.2x |
+| Zig kernels, 6 threads | 1.6 | 80.6 | 22.1x |
+| Intel iGPU via OpenCL Q4_0 kernel | 3.1–3.2 | 42–43 | 11.8–12.5x |
+
+At 4096x4096 (9 MiB, cache resident) the same kernels reach 54–91 GFLOPS with 6
+threads and 32–39 GFLOPS single threaded. The iGPU runs the same Q4_0 weights and
+its results match the CPU to `2e-5`; today it accelerates *kernels*, not whole
+layers (see limitations).
+
+**Measurement note**: these numbers move with background load. The iGPU shares
+the GPU with display and video decode, so a browser playing video while the
+OpenCL kernel runs can halve its measured throughput (37–43 GFLOPS idle vs 8.6
+GFLOPS measured under load). The scripts here take the best of several reps,
+which removes most but not all of that noise; re-run `bench-kernels` with a
+quiet desktop before quoting a figure.
+
+**Numerics**: logits from the Rust/Zig engine match an independent Python
+forward pass written from the math (`tools/ref_forward.py`) exactly to 6
+decimals, including top-5 ordering and the mean-logit checksum.
+
+## vs llama.cpp (measured, same machine, same models)
+
+llama.cpp `ded522f` built beside this directory with clang 23.1.5 + Ninja,
+`-DGGML_NATIVE=ON`, measured with `llama-bench` (`tg64`, best of 5). Models:
+SmolLM-135M Q8_0 from the hub, and the same file requantized to Q4_0 by
+`llama-quantize --allow-requantize`. Both engines on the same files, same
+machine, back to back; `llz` numbers are the median of 3 runs.
+
+| model | llama.cpp | llz before | llz now | speedup | gap now |
+|---|---|---|---|---|---|
+| SmolLM-135M Q4_0 (86 MiB) | 315.2 tok/s (t4) | 82.2 (t6) | **231.9 tok/s** (t4) | **2.8x** | 1.36x slower |
+| SmolLM-135M Q8_0 (136 MiB) | 213.3 tok/s (t4) | 65.8 (t6) | **181.2 tok/s** (t4) | **2.8x** | 1.18x slower |
+
+Single thread, Q4_0: 124 tok/s here against llama.cpp's 177.6.
+
+What closed the gap, in order of measured payoff:
+
+1. **Spin-wait pool instead of channel+condvar** (`backend/cpu.rs`). Dispatch
+   went from ~100 us to a few microseconds: two relaxed stores plus one release
+   increment publish a task slice, workers steal indices from a shared counter,
+   the calling thread works too, and it spins on a completion count. Tasks are
+   plain `Copy` structs, so a dispatch allocates nothing. 82 -> 151 tok/s on
+   its own. Chunks are 4 per thread: finer chunks worsened load balance
+   (16/thread: 140 tok/s at 4 threads, 4/thread: 151).
+2. **int8 dot products via `vpmaddubsw` + `vpmaddwd`** (`kernels/src/gemv.zig`).
+   Zig 0.17 has no `@cImport`, so the two instructions are emitted with inline
+   asm behind feature detection, with the previous portable path as fallback.
+   The dot went from ~15 vector ops per 32 values to ~8. Q4_0's -8 nibble
+   offset is corrected by a scalar FMA per block using `8*sum(x)`, which depends
+   only on the activations and is therefore computed **once per GEMV** rather
+   than once per row. Single-thread kernel: 38.9 -> 58.2 GFLOPS.
+3. **Four rows in flight with prefetch.** Rows are only 324 B wide on this
+   model, so two rows did not give the memory system enough to overlap.
+   207 -> 232 tok/s.
+4. **Use the fast cores, not all of them.** `GetLogicalProcessorInformationEx`
+   reports an efficiency class per core; the default thread count is now the
+   number of fastest cores. On this 4P+2LP Core 7 350 that is 4 threads, and 4
+   beats 6 (232 vs 203): a round cannot finish before its slowest participant.
+   llama.cpp prefers 4 here as well (315 vs 282 at 6).
+
+Still behind, and honestly so: 1.36x on Q4_0, 1.18x on Q8_0. Prefill is the
+larger gap — llama.cpp does 64 tokens at 460 tok/s against our ~290, because
+our prefill is token-at-a-time rather than a batched GEMM.
+
+Reproduce with:
+
+```bash
+build/llz.exe bench models/smollm-135m-q4_0.gguf -n 64 --threads 4
+../llama.cpp/build/bin/llama-bench.exe -m models/smollm-135m-q4_0.gguf -p 0 -n 64 -t 4 -r 5
+```
+
+## QUF: base + residual quantization (`.quf`)
+
+`.quf` is this project's own container. Every weight is stored twice — a **base**
+stream in a normal GGUF block format and a **residual** stream holding what the
+base could not represent — and reading a weight adds the two:
+
+| scheme | streams | bits/weight | block bytes |
+|---|---|---|---|
+| `quf12`  | Q8 + Q4 | 13.00 | 34 + 18 |
+| `quf12r` | Q4 + Q8 | 13.00 | 18 + 34 |
+| `quf6`   | Q4 + Q2 | 7.00  | 18 + 10 |
+| `quf6r`  | Q2 + Q4 | 7.00  | 10 + 18 |
+| `qufl7`  | Q3 + Q4 | 8.00  | 14 + 18 |
+| `qufl7r` | Q4 + Q3 | 8.00  | 18 + 14 |
+
+The number in the name is the nominal weight bits; the extra 0.5 per stream is
+that block's f16 scale. `R` swaps which stage is the base, so `quf12r` puts the
+wide quantizer on the residual and lands 16x closer than `quf12` for the same
+bytes. Q2_0 and Q3_0 are new low-bit blocks (GGUF ids 40/41) on the same
+32-value grid as Q4_0.
+
+```bash
+build/llz.exe quf build models/smollm-135m-q8_0.gguf -o m.quf --scheme quf12r
+build/llz.exe quf eval  models/stories260K.gguf      # quality vs normal GGUFs
+build/llz.exe run m.quf -p "The capital of France is"
+build/llz.exe run m.quf -p "..." --quf-base        # skip the residual: base speed
+```
+
+**Quality** (`llz quf eval` on stories260K, which is stored as F32, so the
+error is measured against real weights):
+
+| format | bits/wt | rel RMSE | vs best single GGUF ≤ same size |
+|---|---|---|---|
+| f16 | 16.00 | 0.0424% | — |
+| q8_0 | 8.50 | 0.5398% | — |
+| q4_0 | 4.50 | 8.5422% | — |
+| **quf12** | 13.00 | **0.0357%** | **15.1x closer** |
+| **quf12r** | 13.00 | **0.0353%** | **15.3x closer** |
+| **qufl7r** | 8.00 | **1.3004%** | **6.6x closer** |
+| **quf6** | 7.00 | **2.8442%** | **3.0x closer** |
+
+Every pair reconstructs closer than the best normal GGUF that stores no more
+bytes, and `quf12`/`quf12r` also beat F16 while being 19% smaller.
+
+**Speed** (SmolLM-135M, 4 threads, best of 3): `quf12r` decodes 125.4 tok/s at
+210 MiB against F16's 133.9 tok/s at 258 MiB — fewer bytes, 6% slower, because 13
+bits/weight of integer dots is ALU-bound (~27 GB/s) where F16's convert+FMA kernel
+is bandwidth-bound (~36 GB/s). Its base-only path runs **237.3 tok/s**, 1.77x
+F16, at Q4 quality. `quf6` at 7.0 bits/weight runs 144.3 tok/s against Q8_0's
+177.0, 17% smaller and 5x worse on error — a 6-bit point, not an 8-bit one.
+
+Details, container layout and the full tables: [docs/QUF.md](docs/QUF.md).
+
+## Quick start
+
+```bash
+bash build.sh                      # kernels, runtime, C ABI check, plan compiler, budget
+
+build/llz.exe devices              # Intel CPU / iGPU / NPU inventory
+build/llz.exe info  models/smollm-135m-q8_0.gguf
+build/llz.exe run   models/smollm-135m-q8_0.gguf -p "The capital of France is" -n 40
+build/llz.exe bench models/smollm-135m-q8_0.gguf -n 64
+build/llz.exe bench-kernels --threads 6
+build/llz.exe quf build models/smollm-135m-q4_0.gguf -o models/smollm-135m-quf6.quf --scheme quf6
+
+# Goose plan compiler -> plan the runtime executes
+.toolchain/goose/goose-v2026.4-windows-x64/goose.exe run goose/plan.goose -- \
+    models/smollm-135m-q8_0.gguf --out build/plan.json --device cpu
+build/llz.exe run models/smollm-135m-q8_0.gguf -p "Hello" --plan build/plan.json
+```
+
+No model handy? `python tools/make_tiny_gguf.py models/tiny.gguf --quant q4_0`
+writes a deterministic, valid LLaMA GGUF in under a second.
+
+## The 12% rule
+
+`python tools/cpp_budget.py` counts the port's own source and enforces the cap:
+
+```
+  C/C++     176 lines   3.50%
+  Goose     305 lines   6.07%
+  Rust     3921 lines  78.03%
+  Zig       623 lines  12.40%
+  total    5025 lines
+  C/C++ share 3.50% (limit 12%): OK
+```
+
+The only C is `c/llz_kernels.h` (the ABI contract shared by all three
+languages) and `c/abi_check.c`, a conformance test that catches signature drift
+between the Zig exports and the Rust bindings. No C or C++ is used for compute,
+parsing, scheduling or glue beyond that boundary.
+
+## How the languages split
+
+| language | job | where |
+|---|---|---|
+| **Rust** | GGUF container, SentencePiece/byte-level BPE tokenizer, LLaMA graph, KV cache, sampler, thread pool, device discovery, CLI | `crates/llz/src` |
+| **Zig** | hot kernels: Q4_0/Q8_0/Q2_0/Q3_0/F16/F32 GEMV and the fused QUF pair GEMV, RMSNorm, RoPE, softmax, SiLU·gate, attention, argmax; exported as a C ABI library | `kernels/src` |
+| **Goose** | execution-plan compiler/runtime: parses the GGUF header itself, picks the kernel family from the tensor mix, emits `plan.json`, drives the schedule | `goose/plan.goose` |
+| **C** | kernel ABI header + conformance check only | `c/` |
+| **OpenCL C** | iGPU kernels (Q4_0 GEMV, F32 GEMV) compiled at runtime | `crates/llz/src/backend/opencl.rs` |
+
+The Rust runtime consumes the Goose plan: `--plan` sets the thread count and the
+`fused_qkv` / `fused_swiglu` flags, which make q/k/v and gate/up share a single
+activation-quantization pass instead of re-quantizing per matrix.
+
+## Device support
+
+| target | status |
+|---|---|
+| **Intel CPU** | complete: full graph, quantized weights in place, thread-parallel GEMV. AVX2/FMA/F16C/BMI2 baseline, runs on any Intel Core since Haswell. |
+| **Intel iGPU / dGPU** | kernels complete and verified (OpenCL Q4_0 + F32 GEMV, level-zero enumeration). Whole-layer offload is not wired into the graph yet. |
+| **Intel NPU** | enumerated and classified (`ZE_DEVICE_TYPE_VPU` → "Intel(R) AI Boost") through Level Zero. No NPU execution path yet; OpenVINO/Level Zero is the intended route. |
+
+`llz devices` on this machine:
+
+```
+[CPU ] Intel(R) Core(TM) 7 350      6 threads | kernels v2 | avx2 fma f16c
+[IGPU] Intel(R) Graphics            Level Zero GPU (integrated) vendor 0x8086 device 0xfd80
+[IGPU] Intel(R) Graphics            OpenCL OpenCL 3.0 NEO | 16 CUs @ 2600 MHz | kernels built
+[NPU ] Intel(R) AI Boost            Level Zero NPU (integrated) vendor 0x8086 device 0xfd3e
+```
+
+## Limitations (honest list)
+
+- **Quantization formats**: F32, F16, Q4_0, Q8_0, and the project's own Q2_0,
+  Q3_0 and `.quf` base+residual pairs. K-quants (`Q4_K_M`,
+  `Q5_K_M`, `Q6_K`, ...) are parsed but refused with a clear error, so most
+  large community models will not load yet. This is the biggest gap to
+  llama.cpp.
+- **Architectures**: `llama` family only (LLaMA 1/2/3 layout, TinyLlama,
+  SmolLM, stories). No MoE, no MLA, no Phi/Gemma/Qwen-specific graphs.
+- **Prefill is token-at-a-time**, so prompt processing is slower than a batched
+  GEMM implementation.
+- **iGPU and NPU do not execute the graph.** The iGPU kernel path is real and
+  numerically verified, but layers still run on the CPU; the NPU is only
+  inventoried.
+- **No `mmap`**: models are read into memory, so a model costs its full file
+  size in RAM.
+- No grammar-constrained sampling, no LoRA, no speculative decoding, no
+  multimodal.
+
+## Layout
+
+```
+Llama.Zig/
+  build.sh                 one-command build + all checks
+  kernels/                 Zig: SIMD kernels, C ABI exports, unit tests
+  crates/llz/              Rust: GGUF, tokenizer, graph, backends, CLI
+  goose/plan.goose         Goose: execution-plan compiler/runtime
+  c/llz_kernels.h          the ABI contract (C)
+  c/abi_check.c            ABI conformance check (C)
+  tools/make_tiny_gguf.py  deterministic test model generator
+  tools/ref_forward.py     independent Python reference forward pass
+  tools/cpp_budget.py      enforces the 12% C/C++ cap
+  docs/                    architecture, backends, QUF, Goose notes
+  models/*.quf             base+residual containers written by `llz quf build`
+```
+
+## Verification
+
+```bash
+bash build.sh          # zig build test, cargo test, C ABI check, goose plan, budget
+```
+
+- `zig build test` — kernel unit tests (Q4_0 round trip, RMSNorm, softmax).
+- `cargo test` — GGUF header/tensor parsing, JSON round trip, f16 conversion,
+  quantized GEMV against a dequantized reference, sampler determinism.
+- `build/abi_check.exe` — 11 checks across the whole C ABI (quantization round
+  trips, GEMV identity, RMSNorm, softmax, SiLU, RoPE, attention, argmax).
+- `goose check goose/plan.goose` + a real run against a GGUF.

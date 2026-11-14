@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Build Llama.Zig end to end: Zig kernels, Rust runtime, C ABI check, and the
+# Goose plan compiler. Run from anywhere; artefacts land in ./build.
+set -euo pipefail
+
+cd "$(dirname "$0")"
+ROOT="$PWD"
+BUILD="$ROOT/build"
+GOOSE="$ROOT/.toolchain/goose/goose-v2026.4-windows-x64/goose.exe"
+mkdir -p "$BUILD" models
+
+step() { printf '\n==> %s\n' "$*"; }
+
+step "zig kernels (x86-64-v3 baseline: AVX2/FMA/F16C/BMI2)"
+(cd kernels && zig build -Drelease=true)
+ls -1 kernels/zig-out/lib
+if [ -f kernels/zig-out/bin/llz_kernels_g.dll ]; then
+    cp kernels/zig-out/bin/llz_kernels_g.dll "$BUILD/"
+fi
+
+step "rust runtime"
+(cd crates/llz && cargo build --release)
+cp crates/llz/target/release/llz.exe "$BUILD/llz.exe"
+
+step "c abi conformance check"
+clang -O2 -I c c/abi_check.c kernels/zig-out/lib/llz_kernels.lib -o "$BUILD/abi_check.exe"
+"$BUILD/abi_check.exe"
+
+step "zig kernel unit tests"
+(cd kernels && zig build test)
+
+step "rust unit tests"
+(cd crates/llz && cargo test --release --quiet)
+
+step "test model (tiny, deterministic)"
+if [ ! -f models/tiny-q4_0.gguf ]; then
+    python tools/make_tiny_gguf.py models/tiny-q4_0.gguf --quant q4_0
+fi
+
+step "quf container round trip"
+"$BUILD/llz.exe" quf build models/tiny-q4_0.gguf -o "$BUILD/tiny.quf" --scheme quf6 | sed -n '1,3p'
+"$BUILD/llz.exe" run "$BUILD/tiny.quf" -p "the" -n 4 --temp 0 2>/dev/null | tail -n 1
+"$BUILD/llz.exe" run "$BUILD/tiny.quf" -p "the" -n 4 --temp 0 --quf-base 2>/dev/null | tail -n 1
+
+step "goose plan compiler (JIT) and runtime"
+if [ -x "$GOOSE" ]; then
+    "$GOOSE" run goose/plan.goose -- models/tiny-q4_0.gguf --out "$BUILD/plan.json"
+    "$BUILD/llz.exe" run models/tiny-q4_0.gguf -p "the" -n 8 --temp 0 --plan "$BUILD/plan.json" 2>&1 | tail -n 3
+else
+    echo "goose not found at $GOOSE - skipping the plan compiler"
+fi
+
+step "language budget"
+python tools/cpp_budget.py --quiet
+
+step "done"
+echo "artefacts in $BUILD:"
+ls -1 "$BUILD"

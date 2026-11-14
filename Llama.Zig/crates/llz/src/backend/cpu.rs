@@ -1,0 +1,818 @@
+//! CPU backend: Rust calls the Zig kernels over a C ABI, and fans wide GEMVs
+//! out across a spin-wait worker pool.
+
+use crate::gguf::DType;
+use crate::tensor::{Quf, Tensor, Weight};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+mod ffi {
+    extern "C" {
+        pub fn llz_kernel_version() -> u32;
+        pub fn llz_quantize_q8_0(x: *const f32, out: *mut u8, n: usize);
+        pub fn llz_quantize_q4_0(x: *const f32, out: *mut u8, n: usize);
+        pub fn llz_quantize_q2_0(x: *const f32, out: *mut u8, n: usize);
+        pub fn llz_quantize_q3_0(x: *const f32, out: *mut u8, n: usize);
+        pub fn llz_dequantize_q4_0(src: *const u8, out: *mut f32, n: usize);
+        pub fn llz_dequantize_q8_0(src: *const u8, out: *mut f32, n: usize);
+        pub fn llz_dequantize_q2_0(src: *const u8, out: *mut f32, n: usize);
+        pub fn llz_dequantize_q3_0(src: *const u8, out: *mut f32, n: usize);
+        pub fn llz_quf_block_bytes(scheme: u32) -> usize;
+        pub fn llz_quf_row_bytes(scheme: u32, n: usize) -> usize;
+        pub fn llz_quf_encode(x: *const f32, base: *mut u8, res: *mut u8, n: usize, scheme: u32);
+        pub fn llz_quf_dequantize(
+            base: *const u8,
+            res: *const u8,
+            out: *mut f32,
+            n: usize,
+            scheme: u32,
+        );
+        pub fn llz_gemv_q2_0(w: *const u8, xq8: *const u8, y: *mut f32, n_out: usize, k: usize);
+        pub fn llz_gemv_q3_0(w: *const u8, xq8: *const u8, y: *mut f32, n_out: usize, k: usize);
+        pub fn llz_gemv_quf(
+            base: *const u8,
+            res: *const u8,
+            xq8: *const u8,
+            y: *mut f32,
+            n_out: usize,
+            k: usize,
+            scheme: u32,
+        );
+        pub fn llz_gemv_q4_0(w: *const u8, xq8: *const u8, y: *mut f32, n_out: usize, k: usize);
+        pub fn llz_gemv_q8_0(w: *const u8, xq8: *const u8, y: *mut f32, n_out: usize, k: usize);
+        pub fn llz_gemv_f32(w: *const f32, x: *const f32, y: *mut f32, n_out: usize, k: usize);
+        pub fn llz_gemv_f16(w: *const u8, x: *const f32, y: *mut f32, n_out: usize, k: usize);
+        pub fn llz_rmsnorm(x: *const f32, w: *const f32, out: *mut f32, n: usize, eps: f32);
+        pub fn llz_softmax(x: *mut f32, n: usize);
+        pub fn llz_rope_apply(
+            q: *mut f32,
+            k: *mut f32,
+            n_head: usize,
+            n_kv: usize,
+            head_dim: usize,
+            cos: *const f32,
+            sin: *const f32,
+        );
+        pub fn llz_silu_mul(gate: *mut f32, up: *const f32, out: *mut f32, n: usize);
+        pub fn llz_add_inplace(dst: *mut f32, src: *const f32, n: usize);
+        pub fn llz_attn_head(
+            q: *const f32,
+            kc: *const f32,
+            vc: *const f32,
+            out: *mut f32,
+            scores: *mut f32,
+            n_ctx: usize,
+            kv_stride: usize,
+            head_dim: usize,
+            h: usize,
+            scale: f32,
+        );
+        pub fn llz_attn_head_iquf(
+            q: *const f32,
+            kbase: *const u8,
+            vbase: *const u8,
+            kres: *const u8,
+            vres: *const u8,
+            nblk: usize,
+            out: *mut f32,
+            scores: *mut f32,
+            n_ctx: usize,
+            head_dim: usize,
+            h: usize,
+            scale: f32,
+        );
+        pub fn llz_argmax(x: *const f32, n: usize) -> usize;
+    }
+}
+
+pub fn quantize_q4_0(src: &[f32]) -> Vec<u8> {
+    let mut out = vec![0u8; src.len() / 32 * 18];
+    unsafe { ffi::llz_quantize_q4_0(src.as_ptr(), out.as_mut_ptr(), src.len()) };
+    out
+}
+
+pub fn quantize_q8_0(src: &[f32]) -> Vec<u8> {
+    let mut out = vec![0u8; src.len() / 32 * 34];
+    unsafe { ffi::llz_quantize_q8_0(src.as_ptr(), out.as_mut_ptr(), src.len()) };
+    out
+}
+
+pub fn dequant_q4_0(src: &[u8], out: &mut [f32]) {
+    unsafe { ffi::llz_dequantize_q4_0(src.as_ptr(), out.as_mut_ptr(), out.len()) }
+}
+
+pub fn dequant_q8_0(src: &[u8], out: &mut [f32]) {
+    unsafe { ffi::llz_dequantize_q8_0(src.as_ptr(), out.as_mut_ptr(), out.len()) }
+}
+
+pub fn quantize_q2_0(src: &[f32]) -> Vec<u8> {
+    let mut out = vec![0u8; src.len() / 32 * 10];
+    unsafe { ffi::llz_quantize_q2_0(src.as_ptr(), out.as_mut_ptr(), src.len()) };
+    out
+}
+
+pub fn quantize_q3_0(src: &[f32]) -> Vec<u8> {
+    let mut out = vec![0u8; src.len() / 32 * 14];
+    unsafe { ffi::llz_quantize_q3_0(src.as_ptr(), out.as_mut_ptr(), src.len()) };
+    out
+}
+
+pub fn dequant_q2_0(src: &[u8], out: &mut [f32]) {
+    unsafe { ffi::llz_dequantize_q2_0(src.as_ptr(), out.as_mut_ptr(), out.len()) }
+}
+
+pub fn dequant_q3_0(src: &[u8], out: &mut [f32]) {
+    unsafe { ffi::llz_dequantize_q3_0(src.as_ptr(), out.as_mut_ptr(), out.len()) }
+}
+
+/// Bytes per 32-value block of a single-stage format.
+pub fn block_bytes(dtype: DType) -> usize {
+    match dtype {
+        DType::Q2_0 => 10,
+        DType::Q3_0 => 14,
+        DType::Q4_0 => 18,
+        DType::Q8_0 => 34,
+        DType::F16 => 64,
+        _ => 128,
+    }
+}
+
+pub fn quantize_kind(src: &[f32], dtype: DType) -> Vec<u8> {
+    match dtype {
+        DType::Q2_0 => quantize_q2_0(src),
+        DType::Q3_0 => quantize_q3_0(src),
+        DType::Q4_0 => quantize_q4_0(src),
+        DType::Q8_0 => quantize_q8_0(src),
+        other => panic!("quantize_kind: {} is not a block format", other.name()),
+    }
+}
+
+pub fn dequant_kind(src: &[u8], out: &mut [f32], dtype: DType) {
+    match dtype {
+        DType::Q2_0 => dequant_q2_0(src, out),
+        DType::Q3_0 => dequant_q3_0(src, out),
+        DType::Q4_0 => dequant_q4_0(src, out),
+        DType::Q8_0 => dequant_q8_0(src, out),
+        other => panic!("dequant_kind: {} is not a block format", other.name()),
+    }
+}
+
+/// Split one row into a base stream and a residual stream, writing into buffers
+/// the caller owns so a hot loop can reuse them.
+pub fn quf_encode_into(src: &[f32], base: &mut [u8], res: &mut [u8], scheme: Quf) {
+    debug_assert_eq!(base.len(), scheme.base().row_bytes(src.len()));
+    debug_assert_eq!(res.len(), scheme.res().row_bytes(src.len()));
+    unsafe {
+        ffi::llz_quf_encode(src.as_ptr(), base.as_mut_ptr(), res.as_mut_ptr(), src.len(), scheme.id())
+    };
+}
+
+/// Split one row into a base stream and a residual stream.
+pub fn quf_encode(src: &[f32], scheme: Quf) -> (Vec<u8>, Vec<u8>) {
+    let mut base = vec![0u8; scheme.base().row_bytes(src.len())];
+    let mut res = vec![0u8; scheme.res().row_bytes(src.len())];
+    quf_encode_into(src, &mut base, &mut res, scheme);
+    (base, res)
+}
+
+pub fn quf_dequant(base: &[u8], res: &[u8], out: &mut [f32], scheme: Quf) {
+    unsafe {
+        ffi::llz_quf_dequantize(base.as_ptr(), res.as_ptr(), out.as_mut_ptr(), out.len(), scheme.id())
+    }
+}
+
+pub fn quf_row_bytes(scheme: Quf, n: usize) -> usize {
+    n / 32 * scheme.block_bytes()
+}
+
+pub fn kernel_version() -> u32 {
+    unsafe { ffi::llz_kernel_version() }
+}
+
+
+/// One GEMV over a row range. `w` already points at the first row this task
+/// owns, so a task carries no row offset arithmetic beyond its pointer.
+#[derive(Clone, Copy)]
+pub struct Task {
+    pub kind: u8,
+    pub w: usize,
+    /// Second weight stream (a QUF residual); 0 for single-stage kernels.
+    pub w2: usize,
+    pub x: usize,
+    pub y: usize,
+    pub rows: usize,
+    pub k: usize,
+    /// QUF scheme id for kind 6; unused otherwise.
+    pub aux: u8,
+}
+
+impl Task {
+    #[inline]
+    unsafe fn run(&self) {
+        match self.kind {
+            0 => ffi::llz_gemv_q4_0(self.w as *const u8, self.x as *const u8, self.y as *mut f32, self.rows, self.k),
+            1 => ffi::llz_gemv_q8_0(self.w as *const u8, self.x as *const u8, self.y as *mut f32, self.rows, self.k),
+            2 => ffi::llz_gemv_f32(self.w as *const f32, self.x as *const f32, self.y as *mut f32, self.rows, self.k),
+            3 => ffi::llz_gemv_f16(self.w as *const u8, self.x as *const f32, self.y as *mut f32, self.rows, self.k),
+            4 => ffi::llz_gemv_q2_0(self.w as *const u8, self.x as *const u8, self.y as *mut f32, self.rows, self.k),
+            5 => ffi::llz_gemv_q3_0(self.w as *const u8, self.x as *const u8, self.y as *mut f32, self.rows, self.k),
+            _ => ffi::llz_gemv_quf(
+                self.w as *const u8,
+                self.w2 as *const u8,
+                self.x as *const u8,
+                self.y as *mut f32,
+                self.rows,
+                self.k,
+                self.aux as u32,
+            ),
+        }
+    }
+}
+
+const MAX_TASKS: usize = 128;
+/// Tasks per thread. Fine chunks matter on a hybrid CPU: the low-power cores
+/// are several times slower than the P-cores, and with coarse chunks a single
+/// straggler decides when the whole round finishes.
+const CHUNKS_PER_THREAD: usize = 4;
+
+struct Inner {
+    n: usize,
+    gen: AtomicUsize,
+    done: AtomicUsize,
+    next: AtomicUsize,
+    tasks: AtomicPtr<Task>,
+    len: AtomicUsize,
+    stop: AtomicBool,
+}
+
+/// Persistent worker pool with a spin-wait publication barrier.
+///
+/// The first version woke workers through an mpsc channel and a condvar and
+/// waited on `std::sync::Barrier`, measured at ~100 us per dispatch. At ~90
+/// GEMV calls per token that cost more than the arithmetic it was spreading,
+/// so six threads performed like one. Here a dispatch is two relaxed stores
+/// plus one release increment, workers steal task indices from a shared
+/// counter, and the caller works too and spins on a completion count.
+pub struct Pool {
+    inner: Arc<Inner>,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Pool {
+    pub fn new(n: usize) -> Pool {
+        let inner = Arc::new(Inner {
+            n,
+            gen: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            next: AtomicUsize::new(0),
+            tasks: AtomicPtr::new(std::ptr::null_mut()),
+            len: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+        });
+        let mut handles = Vec::with_capacity(n);
+        for _ in 0..n {
+            let inner = Arc::clone(&inner);
+            handles.push(std::thread::spawn(move || worker(&inner)));
+        }
+        Pool { inner, handles: Mutex::new(handles) }
+    }
+
+    pub fn threads(&self) -> usize {
+        self.inner.n
+    }
+
+    /// Publish `tasks`, work on them here, and return once every worker has
+    /// finished. The borrow keeps the slice alive for the whole round.
+    pub fn run_tasks(&self, tasks: &[Task]) {
+        if tasks.is_empty() {
+            return;
+        }
+        let inner = &*self.inner;
+        inner.len.store(tasks.len(), Ordering::Relaxed);
+        inner.tasks.store(tasks.as_ptr() as *mut Task, Ordering::Relaxed);
+        inner.next.store(0, Ordering::Relaxed);
+        inner.done.store(0, Ordering::Relaxed);
+        // Release: everything above must be visible to a worker that sees the
+        // new generation.
+        inner.gen.fetch_add(1, Ordering::Release);
+        work(inner, tasks);
+        if inner.n == 0 {
+            return;
+        }
+        let mut spins = 0u32;
+        while inner.done.load(Ordering::Acquire) < inner.n {
+            if spins < 20_000 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+#[inline]
+fn work(inner: &Inner, tasks: &[Task]) {
+    loop {
+        let i = inner.next.fetch_add(1, Ordering::Relaxed);
+        if i >= tasks.len() {
+            return;
+        }
+        unsafe { tasks.get_unchecked(i).run() }
+    }
+}
+
+fn worker(inner: &Arc<Inner>) -> () {
+    let mut seen = 0usize;
+    let mut idle = 0u32;
+    loop {
+        if inner.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let g = inner.gen.load(Ordering::Acquire);
+        if g == seen {
+            // Never sleep here: Windows rounds a short sleep up to the
+            // ~15.6 ms timer tick, which would stall every dispatch. Spin, and
+            // yield once the wait is clearly long.
+            if idle < 20_000 {
+                std::hint::spin_loop();
+                idle += 1;
+            } else {
+                std::thread::yield_now();
+            }
+            continue;
+        }
+        seen = g;
+        idle = 0;
+        // Safe: the caller published this slice before releasing `gen` and
+        // does not return until every worker has incremented `done`.
+        let tasks = unsafe {
+            let len = inner.len.load(Ordering::Acquire);
+            let ptr = inner.tasks.load(Ordering::Acquire);
+            std::slice::from_raw_parts(ptr, len)
+        };
+        work(inner, tasks);
+        inner.done.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.inner.stop.store(true, Ordering::Release);
+        if let Ok(mut hs) = self.handles.lock() {
+            for h in hs.drain(..) {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+pub struct Cpu {
+    pub pool: Pool,
+    threads: usize,
+    /// Multiply-adds below which a GEMV stays on one thread, because waking
+    /// the pool costs more than the work. Overridable for tuning.
+    par_threshold: usize,
+    /// Task chunks published per thread.
+    chunks_per_thread: usize,
+    /// Decode a QUF tensor from its base stream only: four fifths of Q8_0's
+    /// bytes for QUF12R, and the same quality as the base format on its own.
+    pub quf_base_only: bool,
+}
+
+const DEFAULT_PAR_THRESHOLD: usize = 1 << 17;
+
+#[derive(Clone, Copy)]
+enum KKind {
+    Q4_0,
+    Q8_0,
+    Q2_0,
+    Q3_0,
+    F32,
+    F16,
+}
+
+impl KKind {
+    fn id(self) -> u8 {
+        match self {
+            KKind::Q4_0 => 0,
+            KKind::Q8_0 => 1,
+            KKind::F32 => 2,
+            KKind::F16 => 3,
+            KKind::Q2_0 => 4,
+            KKind::Q3_0 => 5,
+        }
+    }
+
+    fn from_dtype(d: DType) -> Option<KKind> {
+        match d {
+            DType::Q4_0 => Some(KKind::Q4_0),
+            DType::Q8_0 => Some(KKind::Q8_0),
+            DType::Q2_0 => Some(KKind::Q2_0),
+            DType::Q3_0 => Some(KKind::Q3_0),
+            DType::F32 => Some(KKind::F32),
+            DType::F16 => Some(KKind::F16),
+            _ => None,
+        }
+    }
+
+    fn block_bytes(self, k: usize) -> usize {
+        match self {
+            KKind::Q4_0 => k / 32 * 18,
+            KKind::Q8_0 => k / 32 * 34,
+            KKind::Q2_0 => k / 32 * 10,
+            KKind::Q3_0 => k / 32 * 14,
+            KKind::F32 => k * 4,
+            KKind::F16 => k * 2,
+        }
+    }
+}
+
+/// Number of fastest physical cores, on a hybrid CPU.
+///
+/// `GetLogicalProcessorInformationEx` reports an efficiency class per core:
+/// lower is faster. Using every logical CPU on a part with low-power cores is
+/// slower than using the fast ones plus a little idle capacity, because a GEMV
+/// round cannot finish before its slowest participant (measured: 4 threads
+/// 207 tok/s, 6 threads 159 tok/s on a 4P+2LPE Core 7 350).
+#[cfg(windows)]
+fn fast_core_count() -> Option<usize> {
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(
+            relationship: u32,
+            buffer: *mut std::ffi::c_void,
+            len: *mut u32,
+        ) -> i32;
+    }
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    let mut len = 0u32;
+    unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
+    if len < 16 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr() as *mut std::ffi::c_void, &mut len)
+    };
+    if ok == 0 {
+        return None;
+    }
+    let mut classes: Vec<u8> = Vec::new();
+    let mut off = 0usize;
+    while off + 12 <= len as usize {
+        let rel = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
+        let size = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
+        if size < 12 || off + size > len as usize {
+            break;
+        }
+        // PROCESSOR_RELATIONSHIP: BYTE Flags, BYTE EfficiencyClass, ...
+        if rel == RELATION_PROCESSOR_CORE {
+            classes.push(buf[off + 9]);
+        }
+        off += size;
+    }
+    let fastest = *classes.iter().min()?;
+    let n = classes.iter().filter(|&&c| c == fastest).count();
+    // Only meaningful when the machine actually has mixed core kinds.
+    if n >= 1 && n < classes.len() {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn fast_core_count() -> Option<usize> {
+    None
+}
+
+impl Cpu {
+    pub fn new(threads: usize) -> Cpu {
+        let detected = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4);
+        let threads = if threads == 0 {
+            fast_core_count().unwrap_or(detected).min(detected)
+        } else {
+            threads.min(detected.max(1) * 2)
+        };
+        let par_threshold = std::env::var("LLZ_PAR_THRESHOLD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_PAR_THRESHOLD);
+        let chunks_per_thread = std::env::var("LLZ_CHUNKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(CHUNKS_PER_THREAD);
+        // The calling thread works too, so `threads` total means threads-1
+        // workers: `-t 6` really uses 6 cores, like llama.cpp's -t 6.
+        Cpu { pool: Pool::new(threads - 1), threads, par_threshold, chunks_per_thread, quf_base_only: false }
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Quantize a row of activations once, so several weight matrices can
+    /// share it (the plan's `fused_qkv` / `fused_swiglu` flags).
+    pub fn quantize_act(&self, x: &[f32], scratch: &mut [u8]) {
+        let need = x.len() / 32 * 34;
+        assert!(scratch.len() >= need, "q8 scratch too small");
+        unsafe { ffi::llz_quantize_q8_0(x.as_ptr(), scratch.as_mut_ptr(), x.len()) };
+    }
+
+    /// y = W * x for one row of activations, using the quantized weights in
+    /// place. `scratch` must hold `cols/32*34` bytes for the Q8_0 activations.
+    pub fn gemv(&self, w: &Tensor, x: &[f32], y: &mut [f32], scratch: &mut [u8]) {
+        assert_eq!(x.len(), w.cols, "gemv input width");
+        assert!(y.len() >= w.rows, "gemv output rows");
+        match &w.w {
+            Weight::F32(v) => self.dispatch(v.as_ptr() as usize, x.as_ptr() as usize, y.as_mut_ptr() as usize, w.rows, w.cols, KKind::F32),
+            Weight::F16(v) => self.dispatch(v.as_ptr() as usize, x.as_ptr() as usize, y.as_mut_ptr() as usize, w.rows, w.cols, KKind::F16),
+            Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) => {
+                let qbytes = w.cols / 32 * 34;
+                assert!(scratch.len() >= qbytes, "q8 scratch too small");
+                unsafe { ffi::llz_quantize_q8_0(x.as_ptr(), scratch.as_mut_ptr(), w.cols) };
+                let kind = KKind::from_dtype(w.w.dtype()).expect("block dtype");
+                let raw = w.w.raw().expect("raw blocks");
+                self.dispatch(raw.as_ptr() as usize, scratch.as_ptr() as usize, y.as_mut_ptr() as usize, w.rows, w.cols, kind);
+            }
+            Weight::Quf { scheme, base, res } => {
+                let qbytes = w.cols / 32 * 34;
+                assert!(scratch.len() >= qbytes, "q8 scratch too small");
+                unsafe { ffi::llz_quantize_q8_0(x.as_ptr(), scratch.as_mut_ptr(), w.cols) };
+                self.dispatch_quf(
+                    base.raw().expect("base blocks"),
+                    res.raw().expect("residual blocks"),
+                    scratch,
+                    y,
+                    w.rows,
+                    w.cols,
+                    *scheme,
+                );
+            }
+        }
+    }
+
+    /// GEMV against activations already quantized by `quantize_act`.
+    pub fn gemv_prepared(&self, w: &Tensor, xq: &[u8], y: &mut [f32]) {
+        match &w.w {
+            Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) => {
+                let kind = KKind::from_dtype(w.w.dtype()).expect("block dtype");
+                let raw = w.w.raw().expect("raw blocks");
+                self.dispatch(raw.as_ptr() as usize, xq.as_ptr() as usize, y.as_mut_ptr() as usize, w.rows, w.cols, kind);
+            }
+            Weight::Quf { scheme, base, res } => self.dispatch_quf(
+                base.raw().expect("base blocks"),
+                res.raw().expect("residual blocks"),
+                xq,
+                y,
+                w.rows,
+                w.cols,
+                *scheme,
+            ),
+            // f32/f16 weights read the f32 activation buffer, so a prepared
+            // (quantized) activation cannot serve them.
+            Weight::F32(_) | Weight::F16(_) => panic!("gemv_prepared needs a quantized tensor"),
+        }
+    }
+
+    pub fn is_quantized(&self, w: &Tensor) -> bool {
+        matches!(
+            w.w,
+            Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) | Weight::Quf { .. }
+        )
+    }
+
+    fn dispatch(&self, w: usize, x: usize, y: usize, n_out: usize, k: usize, kind: KKind) {
+        let work = n_out.saturating_mul(k);
+        let want = if work < self.par_threshold { 1 } else { self.threads };
+        let chunks = (want * self.chunks_per_thread).min(n_out).min(MAX_TASKS).max(1);
+        if chunks == 1 {
+            let t = Task { kind: kind.id(), w, w2: 0, x, y, rows: n_out, k, aux: 0 };
+            unsafe { t.run() };
+            return;
+        }
+        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0 }; MAX_TASKS];
+        let mut count = 0usize;
+        for i in 0..chunks {
+            let row0 = n_out * i / chunks;
+            let row1 = n_out * (i + 1) / chunks;
+            if row1 <= row0 {
+                continue;
+            }
+            let rows = row1 - row0;
+            let woff = match kind {
+                KKind::Q4_0 => (w as *const u8).wrapping_add(row0 * kind.block_bytes(k)) as usize,
+                KKind::Q8_0 => (w as *const u8).wrapping_add(row0 * kind.block_bytes(k)) as usize,
+                KKind::Q2_0 => (w as *const u8).wrapping_add(row0 * kind.block_bytes(k)) as usize,
+                KKind::Q3_0 => (w as *const u8).wrapping_add(row0 * kind.block_bytes(k)) as usize,
+                KKind::F32 => (w as *const f32).wrapping_add(row0 * k) as usize,
+                KKind::F16 => (w as *const u8).wrapping_add(row0 * k * 2) as usize,
+            };
+            tasks[count] = Task {
+                kind: kind.id(),
+                w: woff,
+                w2: 0,
+                x,
+                y: (y as *mut f32).wrapping_add(row0) as usize,
+                rows,
+                k,
+                aux: 0,
+            };
+            count += 1;
+        }
+        self.dispatch_tasks(&tasks[..count]);
+    }
+
+    /// One publication round over a QUF pair. With `quf_base_only` set the
+    /// residual is never read, so the same file runs at its base format's
+    /// speed with its base format's quality.
+    fn dispatch_quf(
+        &self,
+        base: &[u8],
+        res: &[u8],
+        x: &[u8],
+        y: &mut [f32],
+        n_out: usize,
+        k: usize,
+        scheme: Quf,
+    ) {
+        let base_dtype = scheme.base();
+        let base_kind = KKind::from_dtype(base_dtype).expect("QUF base is a block format");
+        if self.quf_base_only {
+            let b = base.as_ptr() as usize;
+            self.dispatch(b, x.as_ptr() as usize, y.as_mut_ptr() as usize, n_out, k, base_kind);
+            return;
+        }
+        let work = n_out.saturating_mul(k);
+        let want = if work < self.par_threshold { 1 } else { self.threads };
+        let chunks = (want * self.chunks_per_thread).min(n_out).min(MAX_TASKS).max(1);
+        if chunks == 1 {
+            let t = Task {
+                kind: 6,
+                w: base.as_ptr() as usize,
+                w2: res.as_ptr() as usize,
+                x: x.as_ptr() as usize,
+                y: y.as_mut_ptr() as usize,
+                rows: n_out,
+                k,
+                aux: scheme.id() as u8,
+            };
+            unsafe { t.run() }
+            return;
+        }
+        let bstride = k / 32 * block_bytes(base_dtype);
+        let rstride = k / 32 * block_bytes(scheme.res());
+        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0 }; MAX_TASKS];
+        let mut count = 0usize;
+        for i in 0..chunks {
+            let row0 = n_out * i / chunks;
+            let row1 = n_out * (i + 1) / chunks;
+            if row1 <= row0 {
+                continue;
+            }
+            tasks[count] = Task {
+                kind: 6,
+                w: (base.as_ptr() as *const u8).wrapping_add(row0 * bstride) as usize,
+                w2: (res.as_ptr() as *const u8).wrapping_add(row0 * rstride) as usize,
+                x: x.as_ptr() as usize,
+                y: (y.as_mut_ptr() as *mut f32).wrapping_add(row0) as usize,
+                rows: row1 - row0,
+                k,
+                aux: scheme.id() as u8,
+            };
+            count += 1;
+        }
+        self.dispatch_tasks(&tasks[..count]);
+    }
+
+    /// One publication round for a whole set of matrices.
+    pub fn dispatch_tasks(&self, tasks: &[Task]) {
+        self.pool.run_tasks(tasks);
+    }
+
+    pub fn rmsnorm(&self, x: &[f32], w: &[f32], out: &mut [f32], eps: f32) {
+        unsafe { ffi::llz_rmsnorm(x.as_ptr(), w.as_ptr(), out.as_mut_ptr(), x.len(), eps) }
+    }
+
+    pub fn softmax(&self, x: &mut [f32]) {
+        unsafe { ffi::llz_softmax(x.as_mut_ptr(), x.len()) }
+    }
+
+    pub fn rope_apply(
+        &self,
+        q: &mut [f32],
+        k: &mut [f32],
+        n_head: usize,
+        n_kv: usize,
+        head_dim: usize,
+        cos: &[f32],
+        sin: &[f32],
+    ) {
+        assert!(cos.len() >= head_dim / 2 && sin.len() >= head_dim / 2);
+        unsafe {
+            ffi::llz_rope_apply(
+                q.as_mut_ptr(),
+                k.as_mut_ptr(),
+                n_head,
+                n_kv,
+                head_dim,
+                cos.as_ptr(),
+                sin.as_ptr(),
+            )
+        }
+    }
+
+    pub fn silu_mul(&self, gate: &mut [f32], up: &[f32], out: &mut [f32]) {
+        unsafe { ffi::llz_silu_mul(gate.as_mut_ptr(), up.as_ptr(), out.as_mut_ptr(), out.len()) }
+    }
+
+    pub fn add_inplace(&self, dst: &mut [f32], src: &[f32]) {
+        debug_assert_eq!(dst.len(), src.len());
+        unsafe { ffi::llz_add_inplace(dst.as_mut_ptr(), src.as_ptr(), dst.len()) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_head(
+        &self,
+        q: &[f32],
+        kc: &[f32],
+        vc: &[f32],
+        out: &mut [f32],
+        scores: &mut [f32],
+        n_ctx: usize,
+        kv_stride: usize,
+        head_dim: usize,
+        h: usize,
+        scale: f32,
+    ) {
+        unsafe {
+            ffi::llz_attn_head(
+                q.as_ptr(),
+                kc.as_ptr(),
+                vc.as_ptr(),
+                out.as_mut_ptr(),
+                scores.as_mut_ptr(),
+                n_ctx,
+                kv_stride,
+                head_dim,
+                h,
+                scale,
+            )
+        }
+    }
+
+    /// Attention over the quantized KV cache: every row is `nblk` Q4_0 blocks
+    /// followed by its Q2_0 residual stream.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_head_iquf(
+        &self,
+        q: &[f32],
+        kbase: &[u8],
+        vbase: &[u8],
+        kres: &[u8],
+        vres: &[u8],
+        nblk: usize,
+        out: &mut [f32],
+        scores: &mut [f32],
+        n_ctx: usize,
+        head_dim: usize,
+        h: usize,
+        scale: f32,
+    ) {
+        unsafe {
+            ffi::llz_attn_head_iquf(
+                q.as_ptr(),
+                kbase.as_ptr(),
+                vbase.as_ptr(),
+                kres.as_ptr(),
+                vres.as_ptr(),
+                nblk,
+                out.as_mut_ptr(),
+                scores.as_mut_ptr(),
+                n_ctx,
+                head_dim,
+                h,
+                scale,
+            )
+        }
+    }
+
+    pub fn argmax(&self, x: &[f32]) -> usize {
+        unsafe { ffi::llz_argmax(x.as_ptr(), x.len()) }
+    }
+}
+
+/// Portable reference GEMV used by the benchmark to quantify the kernel gain.
+pub fn gemv_ref(w: &Tensor, x: &[f32], y: &mut [f32]) {
+    let k = w.cols;
+    let mut deq = vec![0.0f32; k];
+    for row in 0..w.rows {
+        w.row_into(row, &mut deq);
+        let mut acc = 0.0f32;
+        for i in 0..k {
+            acc += deq[i] * x[i];
+        }
+        y[row] = acc;
+    }
+}
