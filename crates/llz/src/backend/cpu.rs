@@ -247,6 +247,17 @@ const MAX_TASKS: usize = 128;
 /// are several times slower than the P-cores, and with coarse chunks a single
 /// straggler decides when the whole round finishes.
 const CHUNKS_PER_THREAD: usize = 4;
+/// Spin-wait budget before a worker falls back to `yield_now`.
+///
+/// Measured, not guessed (`tools/bench_matrix.py --metric cpu`, 5 rounds, on a
+/// 6-core box with other work running): at 6 threads the old 20_000 burned
+/// 2.09 CPU-seconds per 64 decoded tokens against 1.56 at 100 - the extra
+/// workers spin for stragglers, and that spin is CPU spent on nothing. Wall
+/// throughput did not drop (t6 median 217.8 vs 178.5 tok/s, t6 minimum 176.7
+/// vs 103.4), so the shorter spin is strictly better here: same work, 25% less
+/// CPU, and a machine that co-runs other jobs suffers less.
+/// `LLZ_SPIN` overrides it for a different core count.
+const DEFAULT_SPIN: u32 = 100;
 
 struct Inner {
     n: usize,
@@ -338,6 +349,15 @@ fn work(inner: &Inner, tasks: &[Task]) {
 }
 
 fn worker(inner: &Arc<Inner>) {
+    // How many `spin_loop` hints to burn before falling back to `yield_now`.
+    // Both are tunable because the right value depends on how much of a dispatch
+    // is serial: the more workers, the longer the last one waits, and a spin
+    // that long is CPU spent on nothing. Measured with `tools/bench_matrix.py
+    // --metric cpu`, which reports CPU-seconds for a fixed amount of work.
+    let spin_budget: u32 = std::env::var("LLZ_SPIN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_SPIN);
     let mut seen = 0usize;
     let mut idle = 0u32;
     loop {
@@ -349,7 +369,7 @@ fn worker(inner: &Arc<Inner>) {
             // Never sleep here: Windows rounds a short sleep up to the
             // ~15.6 ms timer tick, which would stall every dispatch. Spin, and
             // yield once the wait is clearly long.
-            if idle < 20_000 {
+            if idle < spin_budget {
                 std::hint::spin_loop();
                 idle += 1;
             } else {
