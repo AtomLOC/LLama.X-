@@ -21,7 +21,11 @@ usage:
 `--env KEY=v1,v2,...` turns a runtime knob into a config dimension, so knob values
 are compared inside the same interleaved run as thread counts instead of one run
 after the other. The knobs `Cpu::new` reads are `LLZ_CHUNKS` (chunks per thread,
-default 4) and `LLZ_PAR_THRESHOLD` (minimum work before it goes parallel).
+default 4), `LLZ_SPIN` (spin budget, default 100) and `LLZ_PAR_THRESHOLD` (minimum
+work before it goes parallel).
+
+`--args "--prompt-tokens 512"` passes extra `llz bench` flags through, which is how
+a prefill claim at a fixed context length is measured interleaved.
 
 Exit code 0 always: this is a measurement, not a gate. Read the table.
 """
@@ -83,8 +87,8 @@ def child_cpu_seconds(proc=None):
     return None
 
 
-def run_once(exe, model, tokens, threads, field, env_var=None, metric="wall"):
-    cmd = [exe, "bench", model, "-n", str(tokens), "--threads", str(threads)]
+def run_once(exe, model, tokens, threads, field, env_var=None, metric="wall", extra=()):
+    cmd = [exe, "bench", model, "-n", str(tokens), "--threads", str(threads)] + list(extra)
     env = None
     if env_var:
         env = dict(os.environ)
@@ -140,6 +144,7 @@ def main():
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--field", default="decode", choices=("decode", "prefill"))
     ap.add_argument("--env", default="", help="KEY=v1,v2,... runtime knob to sweep")
+    ap.add_argument("--args", default="", help="extra `llz bench` flags, e.g. --prompt-tokens 512")
     ap.add_argument("--metric", default="wall", choices=("wall", "cpu"),
                     help="wall: tok/s (higher better). cpu: CPU-seconds for the fixed "
                          "job (lower better) - the contention-resistant one.")
@@ -151,6 +156,7 @@ def main():
     unit = "cpu-s" if lower_is_better else "%s tok/s" % args.field
     thread_counts = [int(t) for t in args.threads.split(",") if t.strip()]
     env_key, env_values = parse_env(args.env)
+    extra = args.args.split() if args.args else []
     # A config is one (threads, knob value) pair; the label is what the table shows.
     configs = []
     for t in thread_counts:
@@ -162,7 +168,7 @@ def main():
     # One warmup per config, so page cache and thread-pool setup are paid before
     # the first measured round.
     for name, t, env in configs:
-        run_once(args.exe, args.model, args.tokens, t, args.field, env, args.metric)
+        run_once(args.exe, args.model, args.tokens, t, args.field, env, args.metric, extra)
 
     # Round-robin: config order is fixed inside a round and repeated, so drift
     # from background load lands on every config instead of on whichever one
@@ -170,7 +176,7 @@ def main():
     for r in range(args.rounds):
         for name, t, env in configs:
             samples[name].append(
-                run_once(args.exe, args.model, args.tokens, t, args.field, env, args.metric))
+                run_once(args.exe, args.model, args.tokens, t, args.field, env, args.metric, extra))
         print("round %d/%d done" % (r + 1, args.rounds), file=sys.stderr)
 
     print()
