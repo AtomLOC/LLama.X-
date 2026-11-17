@@ -462,6 +462,10 @@ pub struct Runner {
     kvq_k: Vec<KvIquf>,
     kvq_v: Vec<KvIquf>,
     kv_iquf: bool,
+    /// Pair two prompt tokens per pass over the weights. On by default; set
+    /// `LLZ_NO_PAIR=1` to force the one-token-per-pass path, which is how the two
+    /// are proven to produce identical logits.
+    pair_prefill: bool,
     pub s: Scratch,
     kv_stride: usize,
     rope_cos: Vec<f32>,
@@ -611,6 +615,7 @@ impl Runner {
             n_ctx,
             pos: 0,
             kv_iquf: model_quant,
+            pair_prefill: std::env::var_os("LLZ_NO_PAIR").is_none(),
             kv_k: if model_quant { Vec::new() } else { vec![vec![0.0; kv_len]; n_layer] },
             kv_v: if model_quant { Vec::new() } else { vec![vec![0.0; kv_len]; n_layer] },
             kvq_k: if model_quant { vec![KvIquf::new(n_ctx, kv_stride, keep_k); n_layer] } else { Vec::new() },
@@ -704,6 +709,221 @@ impl Runner {
         }
         t.row_into(token as usize, &mut self.s.tok_emb);
         self.s.x.copy_from_slice(&self.s.tok_emb[..n_embd]);
+    }
+
+    /// Embedding row into a caller-owned buffer, for the second token of a pair.
+    fn embed_to(&self, token: u32, dst: &mut [f32], tmp: &mut [f32]) {
+        let n_embd = self.model.cfg.n_embd;
+        let t = self.model.tensor("token_embd.weight");
+        if token as usize >= t.rows {
+            panic!("token {token} outside vocabulary ({})", t.rows);
+        }
+        t.row_into(token as usize, tmp);
+        dst.copy_from_slice(&tmp[..n_embd]);
+    }
+
+    /// Two adjacent prompt tokens through the network in one pass over the weights.
+    ///
+    /// Prefill used to call `forward` once per prompt token, so every token re-read
+    /// the entire model: a 512-token prompt moved ~44 GB of weights for a 135M
+    /// model while the 16-token decode after it moved 1.4 GB. Here each matrix is
+    /// read once for both positions.
+    ///
+    /// The arithmetic per token is unchanged - same kernels, same order - so this
+    /// produces bit-identical logits to two single-token calls. The only thing that
+    /// differs is how the rows are distributed over the pool. Attention stays
+    /// per-token (token B sees token A's K/V, written before it runs) and only the
+    /// last position computes logits when asked.
+    pub fn forward_pair(&mut self, ta: u32, tb: u32, want_logits: bool) {
+        assert!(!self.kv_iquf, "paired prefill needs a dense f32 KV cache");
+        let cfg = &self.model.cfg;
+        let n_embd = cfg.n_embd;
+        let n_head = cfg.n_head;
+        let n_kv = cfg.n_head_kv;
+        let hd = cfg.head_dim;
+        let eps = cfg.eps;
+        let ff = cfg.n_ff;
+        let pos0 = self.pos;
+        let pos1 = pos0 + 1;
+        assert!(pos1 < self.n_ctx, "context of {} tokens exhausted", self.n_ctx);
+
+        self.embed(ta);
+        let mut tmp = vec![0.0f32; n_embd];
+        let mut xb = vec![0.0f32; n_embd];
+        self.embed_to(tb, &mut xb, &mut tmp);
+        let mut tick = Ticker::new(self.prof.is_some());
+        tick.mark(0); // embed
+
+        let scale = 1.0 / (hd as f32).sqrt();
+        // Second token's working set. Sized like `Scratch`; the allocations are a
+        // few tens of KB per pair against the weight traffic of a whole model.
+        let mut xnb = vec![0.0f32; n_embd];
+        let mut qb = vec![0.0f32; n_head * hd];
+        let mut kb = vec![0.0f32; n_kv * hd];
+        let mut vb = vec![0.0f32; n_kv * hd];
+        let mut attnb = vec![0.0f32; n_head * hd];
+        let mut projb = vec![0.0f32; n_embd];
+        let mut gateb = vec![0.0f32; ff];
+        let mut upb = vec![0.0f32; ff];
+        let mut ffb = vec![0.0f32; ff];
+        let mut q8b = vec![0u8; self.s.q8.len()];
+        {
+            let Model { tensors, cpu, cfg, .. } = &self.model;
+            let s = &mut self.s;
+            let get = |name: &str| -> &Tensor {
+                tensors
+                    .get(name)
+                    .unwrap_or_else(|| panic!("model is missing tensor `{name}`"))
+            };
+            for l in 0..cfg.n_layer {
+                let p = |n: &str| format!("blk.{l}.{n}");
+                let qw = get(&p("attn_q.weight"));
+                let kw = get(&p("attn_k.weight"));
+                let vw = get(&p("attn_v.weight"));
+                let norm = get(&p("attn_norm.weight"));
+                cpu.rmsnorm(&s.x, &norm.row_f32(0), &mut s.xn, eps);
+                cpu.rmsnorm(&xb, &norm.row_f32(0), &mut xnb, eps);
+                tick.mark(1); // attn_norm
+                cpu.quantize_act(&s.xn, &mut s.q8);
+                cpu.quantize_act(&xnb, &mut q8b);
+                {
+                    let mut outs_a: [&mut [f32]; 3] = [&mut s.q, &mut s.k, &mut s.v];
+                    let mut outs_b: [&mut [f32]; 3] = [&mut qb, &mut kb, &mut vb];
+                    cpu.gemv_multi_pair_prepared(&[qw, kw, vw], &s.q8, &q8b, &mut outs_a, &mut outs_b);
+                }
+                tick.mark(2); // qkv_gemv
+
+                let half = hd / 2;
+                let r0 = pos0 * half;
+                let r1 = pos1 * half;
+                cpu.rope_apply(
+                    &mut s.q,
+                    &mut s.k,
+                    n_head,
+                    n_kv,
+                    hd,
+                    &self.rope_cos[r0..r0 + half],
+                    &self.rope_sin[r0..r0 + half],
+                );
+                cpu.rope_apply(
+                    &mut qb,
+                    &mut kb,
+                    n_head,
+                    n_kv,
+                    hd,
+                    &self.rope_cos[r1..r1 + half],
+                    &self.rope_sin[r1..r1 + half],
+                );
+                tick.mark(3); // rope
+
+                let stride = self.kv_stride;
+                {
+                    let (kc, vc) = (&mut self.kv_k[l], &mut self.kv_v[l]);
+                    let (o0, o1) = (pos0 * stride, pos1 * stride);
+                    kc[o0..o0 + n_kv * hd].copy_from_slice(&s.k[..n_kv * hd]);
+                    vc[o0..o0 + n_kv * hd].copy_from_slice(&s.v[..n_kv * hd]);
+                    kc[o1..o1 + n_kv * hd].copy_from_slice(&kb[..n_kv * hd]);
+                    vc[o1..o1 + n_kv * hd].copy_from_slice(&vb[..n_kv * hd]);
+                }
+                tick.mark(4); // kv_write
+
+                // Token A sees positions 0..=pos0, token B sees 0..=pos1 (which
+                // includes A's K/V, written just above).
+                for h in 0..n_head {
+                    let kvh = h * n_kv / n_head;
+                    cpu.attn_head(
+                        &s.q[h * hd..(h + 1) * hd],
+                        &self.kv_k[l],
+                        &self.kv_v[l],
+                        &mut s.attn[h * hd..(h + 1) * hd],
+                        &mut s.scores,
+                        pos0 + 1,
+                        stride,
+                        hd,
+                        kvh,
+                        scale,
+                    );
+                }
+                for h in 0..n_head {
+                    let kvh = h * n_kv / n_head;
+                    cpu.attn_head(
+                        &qb[h * hd..(h + 1) * hd],
+                        &self.kv_k[l],
+                        &self.kv_v[l],
+                        &mut attnb[h * hd..(h + 1) * hd],
+                        &mut s.scores,
+                        pos1 + 1,
+                        stride,
+                        hd,
+                        kvh,
+                        scale,
+                    );
+                }
+                tick.mark(5); // attn
+
+                let ow = get(&p("attn_output.weight"));
+                cpu.quantize_act(&s.attn, &mut s.q8);
+                cpu.quantize_act(&attnb, &mut q8b);
+                {
+                    let mut outs_a: [&mut [f32]; 1] = [&mut s.proj];
+                    let mut outs_b: [&mut [f32]; 1] = [&mut projb];
+                    cpu.gemv_multi_pair_prepared(&[ow], &s.q8, &q8b, &mut outs_a, &mut outs_b);
+                }
+                cpu.add_inplace(&mut s.x, &s.proj);
+                cpu.add_inplace(&mut xb, &projb);
+                tick.mark(6); // attn_out
+
+                let gw = get(&p("ffn_gate.weight"));
+                let uw = get(&p("ffn_up.weight"));
+                let fnorm = get(&p("ffn_norm.weight"));
+                cpu.rmsnorm(&s.x, &fnorm.row_f32(0), &mut s.xn, eps);
+                cpu.rmsnorm(&xb, &fnorm.row_f32(0), &mut xnb, eps);
+                cpu.quantize_act(&s.xn, &mut s.q8);
+                cpu.quantize_act(&xnb, &mut q8b);
+                {
+                    let mut outs_a: [&mut [f32]; 2] = [&mut s.gate, &mut s.up];
+                    let mut outs_b: [&mut [f32]; 2] = [&mut gateb, &mut upb];
+                    cpu.gemv_multi_pair_prepared(&[gw, uw], &s.q8, &q8b, &mut outs_a, &mut outs_b);
+                }
+                cpu.silu_mul(&mut s.gate, &s.up, &mut s.ff);
+                cpu.silu_mul(&mut gateb, &upb, &mut ffb);
+                let dw = get(&p("ffn_down.weight"));
+                cpu.quantize_act(&s.ff, &mut s.q8);
+                cpu.quantize_act(&ffb, &mut q8b);
+                {
+                    let mut outs_a: [&mut [f32]; 1] = [&mut s.proj];
+                    let mut outs_b: [&mut [f32]; 1] = [&mut projb];
+                    cpu.gemv_multi_pair_prepared(&[dw], &s.q8, &q8b, &mut outs_a, &mut outs_b);
+                }
+                cpu.add_inplace(&mut s.x, &s.proj);
+                cpu.add_inplace(&mut xb, &projb);
+                tick.mark(7); // ffn
+            }
+            // Only the second token's logits are ever needed: it is the last
+            // position of the pair, and the caller asks for logits only at the
+            // end of the prompt.
+            if want_logits {
+                let norm = get("output_norm.weight");
+                cpu.rmsnorm(&xb, &norm.row_f32(0), &mut xnb, eps);
+                let out = if tensors.contains_key("output.weight") {
+                    get("output.weight")
+                } else {
+                    get("token_embd.weight")
+                };
+                cpu.gemv(out, &xnb, &mut s.logits, &mut q8b);
+            }
+            // The pair leaves the last token's hidden state in `xb`; keep it where
+            // the single-token path expects the current position to live.
+            s.x.copy_from_slice(&xb);
+        }
+        tick.mark(8); // logits
+        if let Some(p) = self.prof.as_mut() {
+            for i in 0..PROF_N {
+                p.ns[i] += tick.ns[i];
+            }
+            p.steps += 2;
+        }
+        self.pos += 2;
     }
 
     /// One token through the whole network, updating the KV cache at `pos`.
@@ -876,8 +1096,20 @@ impl Runner {
         if prompt.is_empty() {
             return (Vec::new(), stats);
         }
-        for (i, &t) in prompt.iter().enumerate() {
-            self.forward(t, i + 1 == prompt.len());
+        // Paired prefill: two adjacent positions per pass over the weights, which
+        // is where a prompt actually costs its time (every token used to re-read
+        // the whole model). Bit-identical output, and it falls back to
+        // single-token steps for the odd tail or a packed KV cache.
+        let pair_ok = self.pair_prefill && !self.kv_iquf && self.pos + 1 < self.n_ctx;
+        let mut i = 0usize;
+        while pair_ok && i + 1 < prompt.len() {
+            let last = i + 2 == prompt.len();
+            self.forward_pair(prompt[i], prompt[i + 1], last);
+            i += 2;
+        }
+        while i < prompt.len() {
+            self.forward(prompt[i], i + 1 == prompt.len());
+            i += 1;
         }
         stats.prefill_tokens = prompt.len();
         stats.prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
