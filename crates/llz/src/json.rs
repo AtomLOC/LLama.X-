@@ -51,7 +51,7 @@ impl Json {
     pub fn parse(s: &str) -> Result<Json, String> {
         let b: Vec<char> = s.chars().collect();
         let mut i = 0usize;
-        let v = parse_val(&b, &mut i)?;
+        let v = parse_val(&b, &mut i, 0)?;
         skip_ws(&b, &mut i);
         if i != b.len() {
             return Err(format!("trailing characters at {i}"));
@@ -172,7 +172,19 @@ fn skip_ws(b: &[char], i: &mut usize) {
     }
 }
 
-fn parse_val(b: &[char], i: &mut usize) -> Result<Json, String> {
+/// How deep a document may nest. `parse_val` is recursive, so without a bound a
+/// 200 KB plan file of `[[[[...` runs the process out of stack instead of being
+/// rejected (measured: `thread 'main' has overflowed its stack`, exit 3). A plan
+/// is an object of scalars and one string array, and 64 levels is far past
+/// anything a real generator emits, so this costs legitimate inputs nothing.
+const MAX_DEPTH: u32 = 64;
+
+fn parse_val(b: &[char], i: &mut usize, depth: u32) -> Result<Json, String> {
+    // Checked here rather than at the call sites: every recursion goes through
+    // this function, so one guard covers objects, arrays and mixed nesting.
+    if depth > MAX_DEPTH {
+        return Err(format!("json nests deeper than {MAX_DEPTH} levels at {i}"));
+    }
     skip_ws(b, i);
     if *i >= b.len() {
         return Err("unexpected end of json".into());
@@ -188,7 +200,7 @@ fn parse_val(b: &[char], i: &mut usize) -> Result<Json, String> {
             }
             loop {
                 skip_ws(b, i);
-                let k = match parse_val(b, i)? {
+                let k = match parse_val(b, i, depth + 1)? {
                     Json::Str(s) => s,
                     _ => return Err("object key must be a string".into()),
                 };
@@ -197,7 +209,7 @@ fn parse_val(b: &[char], i: &mut usize) -> Result<Json, String> {
                     return Err("expected ':'".into());
                 }
                 *i += 1;
-                let v = parse_val(b, i)?;
+                let v = parse_val(b, i, depth + 1)?;
                 m.insert(k, v);
                 skip_ws(b, i);
                 if *i < b.len() && b[*i] == ',' {
@@ -221,7 +233,7 @@ fn parse_val(b: &[char], i: &mut usize) -> Result<Json, String> {
                 return Ok(Json::Arr(a));
             }
             loop {
-                a.push(parse_val(b, i)?);
+                a.push(parse_val(b, i, depth + 1)?);
                 skip_ws(b, i);
                 if *i < b.len() && b[*i] == ',' {
                     *i += 1;
@@ -319,5 +331,41 @@ fn parse_val(b: &[char], i: &mut usize) -> Result<Json, String> {
                 .map(Json::Num)
                 .map_err(|_| format!("bad number `{lit}`"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plan file is untrusted input, and `parse_val` recurses per nesting
+    /// level. 200_000 levels of `[` is a 400 KB file that used to take the
+    /// process down with a stack overflow instead of returning an error.
+    #[test]
+    fn deep_nesting_is_an_error_not_a_crash() {
+        let n = 200_000;
+        let doc = format!("{}{}", "[".repeat(n), "]".repeat(n));
+        let err = match Json::parse(&doc) {
+            Ok(_) => panic!("deeply nested json parsed instead of being rejected"),
+            Err(e) => e,
+        };
+        assert!(err.contains("nests deeper"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn realistic_nesting_still_parses() {
+        // A plan with a schedule array and a nested tensor_mix object is 3 deep.
+        let src = r#"{"arch":"llama","schedule":["a","b"],"tensor_mix":{"q4_0":38,"q8_0":0}}"#;
+        let v = Json::parse(src).expect("realistic plan shape must parse");
+        assert_eq!(v.get("arch").and_then(|x| x.as_str()), Some("llama"));
+        let mut deep = String::new();
+        for _ in 0..60 {
+            deep.push('[');
+        }
+        deep.push('1');
+        for _ in 0..60 {
+            deep.push(']');
+        }
+        assert!(Json::parse(&deep).is_ok(), "60 levels is inside the budget");
     }
 }

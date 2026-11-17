@@ -34,7 +34,15 @@ fn scalar_size(ty: u32) -> i64 {
 }
 
 // Position just past a metadata value. Arrays carry their element type.
-recursive fn skip_value(b: const u8[:], pos: i64, ty: u32) -> i64 {
+//
+// `depth` bounds the recursion: an array's element type may itself be an array,
+// so a crafted file can nest thousands of levels in a few hundred KB and run the
+// runtime out of native stack. Real GGUF metadata nests two deep at most
+// (tokenizer arrays), so a small budget is generous; past it the value is
+// treated as running to the end of the file, which the caller's bounds checks
+// then reject as truncated.
+recursive fn skip_value(b: const u8[:], pos: i64, ty: u32, depth: i64) -> i64 {
+    if depth <= 0 { return b.len; }
     if ty == 8 {
         let n, ok = binary::read_u64le(b, pos);
         if !ok { return b.len; }
@@ -45,7 +53,12 @@ recursive fn skip_value(b: const u8[:], pos: i64, ty: u32) -> i64 {
         let n, ok2 = binary::read_u64le(b, pos + 4);
         if !ok1 || !ok2 { return b.len; }
         var p = pos + 12;
-        for i in n { p = skip_value(b, p, ety); }
+        // A lying element count must not become a long loop: once the cursor is
+        // past the end there is nothing left to skip.
+        for i in n {
+            if p >= b.len { return b.len; }
+            p = skip_value(b, p, ety, depth - 1);
+        }
         return p;
     }
     return pos + scalar_size(ty);
@@ -151,7 +164,7 @@ fn main() {
             let slen, sok = binary::read_u64le(b, p);
             if sok { arch_off = p + 8; arch_len = slen as i64; }
         }
-        pos = skip_value(b, p, ty);
+        pos = skip_value(b, p, ty, 8);
     }
     if heads_kv == 0 { heads_kv = heads; }
     if arch_off == 0 {

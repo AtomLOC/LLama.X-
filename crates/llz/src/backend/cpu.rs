@@ -18,7 +18,11 @@ mod ffi {
         pub fn llz_dequantize_q8_0(src: *const u8, out: *mut f32, n: usize);
         pub fn llz_dequantize_q2_0(src: *const u8, out: *mut f32, n: usize);
         pub fn llz_dequantize_q3_0(src: *const u8, out: *mut f32, n: usize);
+        // QUF byte-size helpers exported by the Zig side; the Goose planner
+        // binds these by name, so they stay declared even when unused here.
+        #[allow(dead_code)]
         pub fn llz_quf_block_bytes(scheme: u32) -> usize;
+        #[allow(dead_code)]
         pub fn llz_quf_row_bytes(scheme: u32, n: usize) -> usize;
         pub fn llz_quf_encode(x: *const f32, base: *mut u8, res: *mut u8, n: usize, scheme: u32);
         pub fn llz_quf_dequantize(
@@ -44,6 +48,8 @@ mod ffi {
         pub fn llz_gemv_f32(w: *const f32, x: *const f32, y: *mut f32, n_out: usize, k: usize);
         pub fn llz_gemv_f16(w: *const u8, x: *const f32, y: *mut f32, n_out: usize, k: usize);
         pub fn llz_rmsnorm(x: *const f32, w: *const f32, out: *mut f32, n: usize, eps: f32);
+        // exported for the Goose runtime, which binds it by name
+        #[allow(dead_code)]
         pub fn llz_softmax(x: *mut f32, n: usize);
         pub fn llz_rope_apply(
             q: *mut f32,
@@ -84,6 +90,8 @@ mod ffi {
             h: usize,
             scale: f32,
         );
+        // exported for the Goose runtime, which binds it by name
+        #[allow(dead_code)]
         pub fn llz_argmax(x: *const f32, n: usize) -> usize;
     }
 }
@@ -184,6 +192,8 @@ pub fn quf_dequant(base: &[u8], res: &[u8], out: &mut [f32], scheme: Quf) {
     }
 }
 
+// QUF row extent; kept for the Goose planner, which needs it before a run.
+#[allow(dead_code)]
 pub fn quf_row_bytes(scheme: Quf, n: usize) -> usize {
     n / 32 * scheme.block_bytes()
 }
@@ -280,6 +290,8 @@ impl Pool {
         Pool { inner, handles: Mutex::new(handles) }
     }
 
+    // pool width, for the Goose planner's device selection
+    #[allow(dead_code)]
     pub fn threads(&self) -> usize {
         self.inner.n
     }
@@ -325,7 +337,7 @@ fn work(inner: &Inner, tasks: &[Task]) {
     }
 }
 
-fn worker(inner: &Arc<Inner>) -> () {
+fn worker(inner: &Arc<Inner>) {
     let mut seen = 0usize;
     let mut idle = 0u32;
     loop {
@@ -588,7 +600,7 @@ impl Cpu {
     fn dispatch(&self, w: usize, x: usize, y: usize, n_out: usize, k: usize, kind: KKind) {
         let work = n_out.saturating_mul(k);
         let want = if work < self.par_threshold { 1 } else { self.threads };
-        let chunks = (want * self.chunks_per_thread).min(n_out).min(MAX_TASKS).max(1);
+        let chunks = (want * self.chunks_per_thread).min(n_out).clamp(1, MAX_TASKS);
         if chunks == 1 {
             let t = Task { kind: kind.id(), w, w2: 0, x, y, rows: n_out, k, aux: 0 };
             unsafe { t.run() };
@@ -629,6 +641,9 @@ impl Cpu {
     /// One publication round over a QUF pair. With `quf_base_only` set the
     /// residual is never read, so the same file runs at its base format's
     /// speed with its base format's quality.
+    // Kernel-call shaped: the weight/residual/activation/row arguments mirror
+    // the QUF ABI, so the signature stays flat rather than growing a struct.
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_quf(
         &self,
         base: &[u8],
@@ -648,7 +663,7 @@ impl Cpu {
         }
         let work = n_out.saturating_mul(k);
         let want = if work < self.par_threshold { 1 } else { self.threads };
-        let chunks = (want * self.chunks_per_thread).min(n_out).min(MAX_TASKS).max(1);
+        let chunks = (want * self.chunks_per_thread).min(n_out).clamp(1, MAX_TASKS);
         if chunks == 1 {
             let t = Task {
                 kind: 6,
@@ -675,10 +690,10 @@ impl Cpu {
             }
             tasks[count] = Task {
                 kind: 6,
-                w: (base.as_ptr() as *const u8).wrapping_add(row0 * bstride) as usize,
-                w2: (res.as_ptr() as *const u8).wrapping_add(row0 * rstride) as usize,
+                w: base.as_ptr().wrapping_add(row0 * bstride) as usize,
+                w2: res.as_ptr().wrapping_add(row0 * rstride) as usize,
                 x: x.as_ptr() as usize,
-                y: (y.as_mut_ptr() as *mut f32).wrapping_add(row0) as usize,
+                y: y.as_mut_ptr().wrapping_add(row0) as usize,
                 rows: row1 - row0,
                 k,
                 aux: scheme.id() as u8,
@@ -697,10 +712,14 @@ impl Cpu {
         unsafe { ffi::llz_rmsnorm(x.as_ptr(), w.as_ptr(), out.as_mut_ptr(), x.len(), eps) }
     }
 
+    // sampler path entry point; the kernels are already exported for Goose.
+    #[allow(dead_code)]
     pub fn softmax(&self, x: &mut [f32]) {
         unsafe { ffi::llz_softmax(x.as_mut_ptr(), x.len()) }
     }
 
+    // ABI mirrors llz_rope_apply's q/k/head geometry, so the flat shape stays.
+    #[allow(clippy::too_many_arguments)]
     pub fn rope_apply(
         &self,
         q: &mut [f32],
@@ -805,6 +824,8 @@ impl Cpu {
         }
     }
 
+    // sampler path entry point; the kernels are already exported for Goose.
+    #[allow(dead_code)]
     pub fn argmax(&self, x: &[f32]) -> usize {
         unsafe { ffi::llz_argmax(x.as_ptr(), x.len()) }
     }
@@ -813,13 +834,29 @@ impl Cpu {
 /// Portable reference GEMV used by the benchmark to quantify the kernel gain.
 pub fn gemv_ref(w: &Tensor, x: &[f32], y: &mut [f32]) {
     let k = w.cols;
+    // This is the reference the SIMD kernels are checked against, so a shape
+    // mismatch has to fail loudly. Iterating `y.iter_mut().take(w.rows)` alone
+    // would quietly compute fewer rows than the weight has and still look
+    // correct, which is the one failure mode a reference must not have.
+    assert_eq!(
+        y.len(),
+        w.rows,
+        "gemv_ref needs one output slot per weight row ({} rows, {} slots)",
+        w.rows,
+        y.len()
+    );
+    assert!(
+        x.len() >= k,
+        "gemv_ref needs {k} activations for the weight columns, got {}",
+        x.len()
+    );
     let mut deq = vec![0.0f32; k];
-    for row in 0..w.rows {
+    for (row, out) in y.iter_mut().take(w.rows).enumerate() {
         w.row_into(row, &mut deq);
         let mut acc = 0.0f32;
         for i in 0..k {
             acc += deq[i] * x[i];
         }
-        y[row] = acc;
+        *out = acc;
     }
 }

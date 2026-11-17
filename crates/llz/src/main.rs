@@ -224,7 +224,7 @@ fn cmd_info(args: &[String]) -> i32 {
                 .collect(),
         );
         let v = obj(vec![
-            ("arch", s(&g.arch())),
+            ("arch", s(g.arch())),
             ("name", s(&cfg.name)),
             ("version", num(g.version as f64)),
             ("layers", num(cfg.n_layer as f64)),
@@ -235,14 +235,14 @@ fn cmd_info(args: &[String]) -> i32 {
             ("vocab", num(cfg.vocab as f64)),
             ("ctx_train", num(cfg.n_ctx_train as f64)),
             ("params", num(cfg.params as f64)),
-            ("file_bytes", num(g.bytes.len() as f64)),
+            ("file_bytes", num(cfg.file_bytes as f64)),
             ("tensors", tensors),
         ]);
         println!("{}", v.stringify(2));
         return 0;
     }
     println!("{}", path);
-    if let Some(scheme) = g.quf.and_then(|s| tensor::Quf::from_id(s)) {
+    if let Some(scheme) = g.quf.and_then(tensor::Quf::from_id) {
         println!("  container      .quf (QUF v1, {} container)", scheme.name());
     } else {
         println!("  container      .gguf (v{})", g.version);
@@ -588,7 +588,7 @@ fn cmd_ppl(args: &[String]) -> i32 {
     };
     let threads = parse_usize(args, "--threads", 0);
     let ctx = parse_usize(args, "--ctx", 256);
-    let mut model = match Model::load(&path, threads) {
+    let model = match Model::load(&path, threads) {
         Ok(mut m) => {
             m.kv_quant = has(args, "--kv-iquf");
             let (kk, kv) = keep_flags(args);
@@ -697,7 +697,7 @@ fn cmd_quf(args: &[String]) -> i32 {
                     q.bpw()
                 );
             }
-            return 0;
+            0
         }
         "build" => {
             let with_value = ["-o", "--out", "--scheme"];

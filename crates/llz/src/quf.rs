@@ -12,7 +12,7 @@
 //! baseline, not a claim.
 
 use crate::backend::cpu;
-use crate::gguf::{DType, Gguf, QUF_MAGIC, QUF_NO_RESIDUAL};
+use crate::gguf::{DType, Gguf, GGUF_HEADER_LEN, QUF_HEADER_LEN, QUF_MAGIC, QUF_NO_RESIDUAL};
 use crate::tensor::{f16_to_f32, f32_to_f16, Quf, Tensor};
 
 pub const BASE_SUFFIX: &str = ".quf.base";
@@ -33,6 +33,11 @@ impl Target {
             Target::F16 => "f16",
         }
     }
+    /// Bits per weight: the figure the size table in `quf eval` and the docs
+    /// are written in. No call site prints it today because the size report uses
+    /// measured bytes instead; kept because it is the readable form of what each
+    /// target costs.
+    #[allow(dead_code)]
     pub fn bpw(self) -> f64 {
         match self {
             Target::Pair(q) => q.bpw(),
@@ -51,7 +56,7 @@ pub struct BuildReport {
 }
 
 fn align_up(v: usize, a: usize) -> usize {
-    (v + a - 1) / a * a
+    v.div_ceil(a) * a
 }
 
 fn put_str(out: &mut Vec<u8>, s: &str) {
@@ -96,8 +101,20 @@ fn write_quf(path: &str, src: &Gguf, scheme: Quf, tensors: &[QufTensor]) -> Resu
     b.extend_from_slice(&scheme.id().to_le_bytes());
     b.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
     b.extend_from_slice(&(src.kv.len() as u64).to_le_bytes());
-    // Metadata is byte-identical to the source (tokenizer tables included).
-    b.extend_from_slice(&src.bytes[24..src.kv_end]);
+    // Metadata is byte-identical to the source (tokenizer tables included), so
+    // only the header in front of it differs: GGUF's is 24 bytes, QUF's is 32
+    // because it also carries the scheme. Copying from a fixed 24 would drag
+    // the last 8 bytes of a QUF header into the metadata block and write a
+    // container that reports success and cannot be read back.
+    let kv_start = if src.quf.is_some() { QUF_HEADER_LEN } else { GGUF_HEADER_LEN };
+    if src.kv_end < kv_start || src.kv_end > src.bytes.len() {
+        return Err(format!(
+            "source metadata ends at {} bytes, outside its {kv_start}-byte header and {}-byte image",
+            src.kv_end,
+            src.bytes.len()
+        ));
+    }
+    b.extend_from_slice(&src.bytes[kv_start..src.kv_end]);
 
     for (i, t) in tensors.iter().enumerate() {
         put_str(&mut b, &t.name);
@@ -419,4 +436,63 @@ pub fn evaluate(path: &str) -> Result<Vec<SchemeRow>, String> {
         }
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A QUF header is 32 bytes and a GGUF header 24, so the metadata block
+    /// starts at a different offset in each. Building a container from a `.quf`
+    /// source used to copy from a fixed offset 24, which dragged the last 8 bytes
+    /// of the QUF header into the metadata block: `quf build` on a `.quf`
+    /// reported success and wrote a file that could not be read back
+    /// ("file is truncated: need 85899345920 bytes at offset 36").
+    #[test]
+    fn rebuilding_from_a_quf_keeps_the_metadata_aligned() {
+        let key = b"general.architecture";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(QUF_MAGIC);
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // QUF version
+        bytes.extend_from_slice(&Quf::Q12R.id().to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // tensors
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // kv pairs
+        let kv_start = bytes.len();
+        assert_eq!(kv_start, QUF_HEADER_LEN, "fixture must build a real QUF header");
+        bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(key);
+        bytes.extend_from_slice(&8u32.to_le_bytes()); // metadata type: string
+        bytes.extend_from_slice(&5u64.to_le_bytes());
+        bytes.extend_from_slice(b"llama");
+
+        let src = Gguf {
+            version: 3,
+            quf: Some(Quf::Q12R.id()),
+            kv: vec![(
+                "general.architecture".to_string(),
+                crate::gguf::Value::Str("llama".to_string()),
+            )],
+            tensors: Vec::new(),
+            kv_end: bytes.len(),
+            data_start: bytes.len(),
+            alignment: 32,
+            bytes,
+        };
+
+        let dir = std::env::temp_dir().join("llz-quf-rebuild-test");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let out = dir.join("out.quf");
+        let out_str = out.to_string_lossy().to_string();
+        let written = write_quf(&out_str, &src, Quf::Q12R, &[]).expect("write_quf");
+        assert!(written > 0);
+
+        let back = match Gguf::open(&out_str) {
+            Ok(g) => g,
+            Err(e) => panic!("rebuilt container must parse, got: {e}"),
+        };
+        assert_eq!(back.str("general.architecture"), Some("llama"));
+        assert_eq!(back.quf, Some(Quf::Q12R.id()));
+        assert_eq!(back.kv.len(), src.kv.len(), "metadata block must survive the rebuild");
+        let _ = std::fs::remove_file(&out);
+    }
 }

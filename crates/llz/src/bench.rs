@@ -86,6 +86,8 @@ pub fn quf_kernels_sized(threads: usize, rows: usize, cols: usize) -> Vec<Kernel
 
 /// Q4_0 GEMV: kernels (1 thread, N threads) versus the scalar reference,
 /// plus the same weights on the iGPU through OpenCL.
+// Default-size entry point kept alongside `kernels_sized` for quick runs.
+#[allow(dead_code)]
 pub fn kernels(threads: usize, with_gpu: bool) -> Vec<KernelRow> {
     kernels_sized(threads, with_gpu, 4096, 4096)
 }
@@ -118,6 +120,15 @@ pub fn kernels_sized(threads: usize, with_gpu: bool, rows: usize, cols: usize) -
     let mut ys = vec![0.0f32; rows];
     let ms_ref = best_of(2, || gemv_ref(&t, &x, &mut ys)) * 1000.0;
 
+    // How far the vector kernel lands from the scalar reference on the same
+    // bytes. The 1-thread row used to print a hardcoded 0.00000, which reads as
+    // "exact" without anything having been compared; only the N-thread row was
+    // ever checked, and only against 1 thread.
+    let mut max_err_1t = 0.0f32;
+    for i in 0..rows {
+        max_err_1t = max_err_1t.max((y[i] - ys[i]).abs());
+    }
+
     out.push(KernelRow {
         label: "scalar reference, same matrix".to_string(),
         ms: ms_ref,
@@ -130,7 +141,7 @@ pub fn kernels_sized(threads: usize, with_gpu: bool, rows: usize, cols: usize) -
         ms: ms1,
         gflops: flops / ms1 / 1e6,
         speedup: ms_ref / ms1,
-        max_err: 0.0,
+        max_err: max_err_1t,
     });
     out.push(KernelRow {
         label: format!("zig kernels, {threads} threads"),

@@ -21,6 +21,8 @@ pub struct L0Device {
     pub vendor_id: u32,
     pub device_id: u32,
     pub integrated: bool,
+    // which driver exposed the device; reported for diagnostics, not yet read
+    #[allow(dead_code)]
     pub driver: String,
 }
 
@@ -185,9 +187,8 @@ impl LevelZero {
                     continue;
                 }
                 for &dev in devs.iter() {
-                    let mut p = ZeDeviceProperties::default();
                     // ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2
-                    p.stype = 0x0002_0006;
+                    let mut p = ZeDeviceProperties { stype: 0x0002_0006, ..Default::default() };
                     if unsafe { props_fn(dev, &mut p) } != 0 {
                         continue;
                     }
@@ -221,10 +222,13 @@ impl LevelZero {
         &self.devices
     }
 
+    // accelerator filters used by the Goose device selection
+    #[allow(dead_code)]
     pub fn gpus(&self) -> impl Iterator<Item = &L0Device> {
         self.devices.iter().filter(|d| d.kind == "GPU")
     }
 
+    #[allow(dead_code)]
     pub fn npus(&self) -> impl Iterator<Item = &L0Device> {
         self.devices.iter().filter(|d| d.kind == "NPU")
     }

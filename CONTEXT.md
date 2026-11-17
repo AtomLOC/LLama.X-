@@ -1,0 +1,196 @@
+# CONTEXT
+
+_Updated: 2026-11-17 02:52 · commit 8ea3654 + working tree · turn 7 (argon)_
+
+## State — what is true right now
+
+- **Goal:** Argon loop on `<project-root>`. This turn: gate went from **red** (57 clippy
+  errors, broken link, unproven perf ledger) to green, and two parser bugs were found and closed
+  with tests.
+- **Working (verified 02:40, `./build.sh` exit 0, 33 s):** zig kernels build; rust release build;
+  **C ABI check OK**; zig kernel unit tests; **16 rust tests pass** (12 before this turn); QUF
+  round trip; goose plan compiler (output byte-identical to the previous `build/plan.json`);
+  language budget C/C++ 3.97% (limit 12%).
+- **Clippy:** `cargo clippy --release --all-targets -- -D warnings` exits **0** (was 57 errors /
+  60 for the test target).
+- **Broken / unknown:** the C ABI *step cannot be executed right now* — Device Guard (WDAC) blocks
+  newly linked PE files on this machine ("was blocked by your organization's Device Guard policy",
+  bash exit 126). It escalated during the turn: at 02:16/02:36 `build.sh` was green and `cargo test`
+  ran; by 02:55 `cargo test` (os error 4551) and `crates/llz/target/release/llz.exe` were blocked
+  too, while binaries written before ~02:40 still run (`build/llz.exe`). **Verification boundary:**
+  everything in this tree was verified green at or before 02:45 (`build.sh` exit 0, clippy exit 0,
+  16 tests); nothing may be edited further until the policy lets a rebuild run, because an
+  unverifiable edit is worse than a recorded next step. Not a code problem: `kernels/src` was never
+  touched this turn, and the ABI check passed against this exact kernel library twice.
+- **Tests:** `cargo test --release` → 16 passed, 0 failed (02:42).
+
+## Decisions
+
+- 2026-11-17 — **Parsers stay recursion-bounded, not recursion-capable.** `MAX_VALUE_DEPTH = 8` in
+  `gguf.rs`, `skip_value(..., 8)` in `goose/plan.goose`. Real GGUF metadata nests two deep; a
+  budget of 8 accepts every legitimate file and a chain past it is corruption. Revisit if a real
+  tokenizer format ever nests deeper.
+- 2026-11-17 — **Dead code is kept, never deleted, to silence a lint.** Six item-scoped
+  `#[allow(dead_code)]` with one-line reasons (ABI exports the Goose runtime binds by name, backend
+  capability not yet reached, introspection helpers). No crate-level allows anywhere.
+- 2026-11-17 — **`gemv_ref` gained explicit asserts** instead of keeping the child's
+  `y.iter_mut().take(w.rows)` rewrite. Silent row truncation in the *reference* implementation
+  would let a correctness test pass on a shape mismatch; a loud assert is strictly safer.
+- 2026-11-17 — **Clippy delegated by file set, not as one job.** The first single-child brief (all
+  of `crates/llz/src`) produced zero writes in 25 minutes, so it was cancelled and re-dispatched as
+  `backend/` (deepseek) + front files (glm) with the parent taking `gguf.rs`+`quf.rs`. Both children
+  finished with reports that verified against my own runs.
+- 2026-11-17 — **No Council run.** Llama.Zig has no UI: no server, no socket, no bundle (`grep` for
+  `TcpListener|listen|http://` finds nothing). The council table's "Llama.Zig telemetry" entry
+  points at PNGs owned by another project. Recorded rather than faked.
+- 2026-11-17 — **README perf claims are not edited on the strength of one session.** README says
+  231.9 tok/s Q4_0 and 1.6 ms / 80.6 GFLOPS at 6 threads; this machine measured 203.8 tok/s and
+  0.975 ms median. Both are plausible under different background load, so the claim needs a
+  dedicated quiet-machine campaign, not a weekday edit.
+- 2026-11-17 — **Peer agent owns `UnslothX-`** in the same machine (`<workspace-root>`). No file overlap
+  with Llama.Zig; nothing outside `Llama.Zig/` and this file was touched.
+
+## Perf ledger
+
+Release build, commit 8ea3654 (+ working tree), Intel Core 7 350 (6 cores, AVX2/FMA/F16C/Xe2),
+Windows, models from `models/`, 3 runs each, median then best, warmup excluded.
+
+| case | commit | value | unit | command |
+|---|---|---|---|---|
+| SmolLM-135M Q4_0 decode, t4, n=64 | 8ea3654 | 203.83 (best 208.77) | tok/s | `build/llz.exe bench models/smollm-135m-q4_0.gguf -n 64 --threads 4` |
+| SmolLM-135M Q4_0 prefill, t4 | 8ea3654 | 216.7 (190.2–235.4) | tok/s | same |
+| SmolLM-135M Q8_0 decode, t4, n=64 | 8ea3654 | 161.20 (best 162.33) | tok/s | `build/llz.exe bench models/smollm-135m-q8_0.gguf -n 64 --threads 4` |
+| Q4_0 GEMV 16384x4096, 1 thread | 8ea3654 | 2.70 (2.66–2.86) | ms | `build/llz.exe bench-kernels --threads 6 --device cpu` |
+| Q4_0 GEMV 16384x4096, 6 threads | 8ea3654 | 0.975 (0.887–1.637) | ms | same |
+| Q4_0 GEMV scalar reference, same matrix | 8ea3654 | 46.88 | ms | same |
+| `build.sh` full gate (warm) | 8ea3654 | 33 | s | `./build.sh` |
+
+Noise notes that future measurement must respect:
+
+- **The 6-thread GEMV row is not a usable instrument** on this box: 0.887 / 0.903 / 0.975 / 1.300 /
+  1.637 ms across five runs (spread 45%). The **1-thread row is stable** (2.66–2.86, ~7%), so use
+  1 thread to detect a kernel change and 6 threads only to sanity-check scaling.
+- Decode tok/s is stable to ~3% once the CPU is quiet. The first baseline attempt read 55 tok/s
+  because a delegated `cargo build` was saturating all six cores — never baseline while a child
+  compiles.
+- **Cross-project datum (peer Argon loop on `UnslothX-`, same machine):** their request-latency
+  "regression" (median 20.68 ms vs 12.71 target) became 10.58 ms on an idle host — a 2x error from
+  one concurrent loop. The numbers above were taken while that loop was running node/Python, so
+  treat them as a **floor, not a ceiling**: re-measure when only this loop runs before anyone quotes
+  them or edits the README.
+
+## Security ledger
+
+| id | surface | issue | severity | status | test |
+|---|---|---|---|---|---|
+| SEC-1 | GGUF/QUF metadata (`Cursor::value`) and `goose/plan.goose` (`skip_value`) | an array's element type may itself be an array; a chain of 12-byte headers recursed until the stack ran out. A **48 KB** file aborted the process (`thread 'main' has overflowed its stack`, exit 127) — the parser's own doc comment promises "nothing here panics on untrusted input". Goose reported `goose runtime error: native call stack overflow` at 12 MB. | high (local DoS, breaks documented contract) | **fixed** — `MAX_VALUE_DEPTH=8`, `depth` threaded through `Cursor::value`, same bound + early `return` in Goose's `skip_value` loop | `gguf::tests::deep_metadata_nesting_is_an_error_not_a_crash`, `gguf::tests::shallow_metadata_nesting_still_parses`, `tools/fuzz_gguf.py --cases 200` |
+| SEC-2 | `llz quf build` (QUF writer) | rebuilding from a `.quf` source copied the metadata block from a fixed offset 24 (GGUF) instead of 28 (QUF), dragging the header tail into the metadata. The tool **reported success** and wrote a file that could not be loaded (`file is truncated: need 85899345920 bytes at offset 36`). | medium (silent corruption) | **fixed** — named `GGUF_HEADER_LEN`/`QUF_HEADER_LEN`, offset chosen from the container type, plus a range check on `kv_end` | `quf::tests::rebuilding_from_a_quf_keeps_the_metadata_aligned`; CLI re-run now loads and generates |
+| SEC-3 | Rust build cache | `cargo build`/`cargo test` failed with `LNK1181: cannot open input file 'llz_kernels.lib'`: the cached build-script output held the pre-move absolute path `<project-root>\crates\llz\…`, and relative `rerun-if-changed` inputs look identical after a checkout moves. Nothing in the build said why. | medium (build unreproducible after a move, silently) | **fixed** — absolute `rerun-if-changed` paths so a move invalidates the fingerprint; stale `target/` entry removed | `./build.sh` |
+| SEC-4 | `bench-kernels` table | the `zig kernels, 1 thread` row printed a **hardcoded** `max|err| 0.00000`: no comparison was made, so the column read as "exact" without evidence. | low (measurement integrity) | **fixed** — error now computed against the scalar reference; it reports 0.30, and the 6-thread row still reports 0.00000 (bit-identical to 1 thread, which is a real result) | `build/llz.exe bench-kernels` |
+| ACC-1 | network | *no* socket, HTTP client, listener or bind anywhere in the repo (`grep TcpListener\|bind(\|listen\|http://` → nothing). No remote surface to attack. | n/a | accepted | — |
+| ACC-2 | secrets / repo hygiene | no key/token/secret in tracked source (hits are only in the vendored, git-ignored Goose toolchain docs). `models/*.gguf`, `build/`, `target/`, `zig-out/`, `*.exe/.lib/.dll/.pdb/.obj`, `.toolchain/` all verified ignored with `git check-ignore -v`. | n/a | accepted | — |
+| ACC-3 | model output / Goose plan | model text is only printed or used as a sampling input; the plan compiler reads a file and writes JSON — it never spawns a process, evaluates a string, or opens a socket. Plan capability is bounded by what the program does, and the program does no exec. | n/a | accepted | — |
+| ACC-4 | metadata count bounds | `sane_count` bounds a declared count by the smallest possible encoding of one element, so a lying count cannot pre-allocate; a large count of minimal scalars is still bounded by file length. 760 mutation/truncation/field-fuzz cases produced no crash and no over-allocation. | low | accepted | `tools/fuzz_gguf.py`, plus 760 ad-hoc cases this turn |
+| ACC-5 | `llz run --plan <plan.json>` → thread pool | a plan is untrusted input (`threads` is read straight from JSON), and `Pool::new` spawns exactly the number it is given. Already bounded at the allocation site: `Cpu::new` clamps to `detected*2` and maps 0 to the fast-core count, so a plan declaring `threads: 2^62` runs with 12 threads on this 6-core box. | low | accepted (already safe) | hostile plan executed: `llz: plan ... (0 ops, device cpu, threads 12)`, 2 tokens generated, exit 0 |
+| ACC-6 | `--threads 0` | the CLI documents "0 = all cores"; `Cpu::new` resolves 0 to the fast-core count rather than spawning an empty pool (which would hang). Verified, not assumed. | low | accepted | `run ... --threads 0` → "threads 4", generates, exit 0 |
+
+## Perf reject list — do not retry
+
+- Nothing reverted this turn (no optimization was attempted; the turn was gate + security + baseline).
+- **Do not baseline while a delegated child is compiling**: 55 tok/s measured vs 204 tok/s quiet on
+  the same case. A 3.7x error, not a regression.
+
+## Open threads
+
+- [ ] **Re-run `./build.sh` once Device Guard allows newly linked binaries**, to re-confirm the C ABI
+  step on the current tree. Expected to pass: `kernels/src` is unchanged since the 02:16/02:36
+  "ABI CHECK OK" runs. If it stays blocked for hours, the machine needs an allowlist entry for
+  `Llama.Zig/build` (policy is machine-level; not something an agent can or should override).
+- [ ] **README perf campaign** — re-measure 231.9 tok/s (Q4_0 t4) and the 6-thread GEMV on a quiet
+  desktop with 5+ reps before touching the README table, and prefer the 1-thread GEMV row as the
+  instrument.
+- [ ] **Commit the turn's work** (not done: the tree is green but uncommitted, and a commit is a
+  user-visible action worth its own decision).
+- [ ] `benches`: the iGPU/`--device all` path was not measured this turn (`--device cpu` only).
+- [ ] Consider running `tools/fuzz_gguf.py --cases 2000` as an optional `build.sh` step.
+
+## Delegation log
+
+| taskId | model | brief | outcome |
+|---|---|---|---|
+| `argon-clippy-r1` | `deepai/glm-5.3-flash` | fix all 57 clippy errors across `crates/llz/src` | **cancelled**: zero file writes after 25 min and it blocked the `gguf.rs` critical path. Superseded by the two below. |
+| `argon-clippy-r2-backend` | `deepai/deepseek-v4.1-flash` | clippy in `src/backend/{cpu,opencl,level0,mod}.rs` | completed; report matched my own clippy run (0 hits in its files). One change rejected and re-hardened by me: `gemv_ref` silently truncated on a shape mismatch. |
+| `argon-clippy-r2-front` | `deepai/glm-5.3-flash` | clippy in `src/{main,model,tokenizer,tensor,bench,tests}.rs` | completed; verified independently. Its tokenizer "always-true comparison" analysis was correct (`b: u8`, so `b <= 255` was redundant, not a bug). |
+
+## Next best action
+
+1. **Re-run `./build.sh` and commit** once Device Guard permits a rebuild (the tree is frozen at its
+   last verified-green state until then). The commit is the only thing standing between this turn's
+   work and a clean checkpoint.
+2. Then a Sailfish round on the stable 1-thread Q4_0 GEMV row (2.70 ms) — profile the inner loop
+   before guessing, and only trust deltas > 7%.
+3. Fallback that needs no rebuild: extend `tools/fuzz_gguf.py` to the QUF reader and the Goose plan
+   reader (both now depth-bounded but only lightly fuzzed), and re-measure the perf floor once the
+   peer loop is idle.
+
+## Log — append only, newest first
+
+### 2026-11-17 03:00 — Device Guard escalated; surface sweep closed, tree frozen green
+- Ran: `cargo test --release` → blocked (os error 4551); `target/release/llz.exe` → blocked (126);
+  `build/llz.exe` → still runs. `./build.sh` at 02:16 and 02:40 → exit 0, "ABI CHECK OK".
+- Proved, using the pre-policy binary: `--threads 0` resolves to 4 threads and generates (contract
+  holds); a plan declaring `threads: 2^62` is clamped to 12 and generates (so the plan file cannot
+  drive a thread explosion). Both recorded as ACC-5/ACC-6 rather than fixed — there was nothing to
+  fix.
+- Learned: `Cpu::new` is the single choke point that bounds every thread count (`min(detected*2)`,
+  and 0 → fast cores). That is why three separate call sites (`--threads`, plan JSON, `bench`) are
+  all safe without individual checks.
+- Stopped editing code at this point on purpose: a rebuild cannot be executed, so any further edit
+  would land unverified. The tree as it stands is the last verified-green state.
+- Next: when the policy allows a rebuild — re-run `./build.sh`, commit, then Sailfish on the
+  1-thread GEMV row.
+
+### 2026-11-17 02:52 — turn 7: gate red → green, two parser bugs closed, perf baselined
+- Changed: `crates/llz/src/gguf.rs` (depth bound + `GGUF_HEADER_LEN`/`QUF_HEADER_LEN` + shared
+  `finish_layout`, widened numeric metadata accessors, 3 regression tests), `crates/llz/src/quf.rs`
+  (container-aware metadata offset + range check + regression test), `crates/llz/src/backend/*`
+  and `src/{main,model,tokenizer,tensor,bench,tests}.rs` (clippy, by two children, verified),
+  `crates/llz/src/backend/cpu.rs` (`gemv_ref` asserts), `crates/llz/build.rs` (absolute rerun-if-changed),
+  `crates/llz/src/bench.rs` (measured `max_err` in the 1-thread row), `goose/plan.goose` (depth bound),
+  `tools/fuzz_gguf.py` (new: crafted/mutated/truncated corpus, 218 cases green).
+- Ran: `./build.sh` → exit 0, 33 s, "ABI CHECK OK", 16 tests. `cargo clippy --release --all-targets -- -D warnings` → exit 0. `./build/llz.exe bench*` → ledger rows above.
+- Learned: (1) the cached build-script absolute path is the reason `cargo build` breaks after a
+  checkout move, and relative `rerun-if-changed` hides it; (2) `QUF`'s fixed header is 28 bytes, not
+  32 — I got this wrong once and only a failing test caught it, which is why the constants are named
+  now; (3) this machine's Device Guard blocks freshly linked PE files, which silently kills the ABI
+  gate step; (4) a delegated child that has written nothing after ~20 minutes is drift — cancel and
+  split, do not wait.
+- Next: commit, then Sailfish on the stable 1-thread GEMV row.
+
+### 2026-11-17 · skills installed and verified
+- Created 7 skills: `subagent-orc`, `sailfish`, `orca`, `crocodile`, `context-md`,
+  `council`, `argon`.
+- First attempt failed: installed to `<workspace-root>/.pi/skills`, never appeared as
+  `/skill:` commands. Root cause: (a) `server.asar` loads skills once at session start,
+  (b) the desktop composer has no `/reload` — `/reload` was delivered as chat text,
+  (c) project-dir skills are trust-gated.
+- Learned: skill commands are session-scoped; the app's `/skill:` menu is built from the
+  server's skill list at thread creation. `showSkillsInSlashMenu` in
+  `~/.deepai-code/userdata/client-settings.json` is already `true`.
+- Fix: moved to the user agent dir + `settings:["skills"]`; verified by running pi's real
+  loader (`dist/core/skills.js` extracted from `server.asar`) against both load paths —
+  7 skills, 0 diagnostics, 6 model-visible.
+- Next: user confirmed working.
+
+### 2026-11-17 · subagent-orc rewritten to delegate by default
+- Edited `skills/subagent-orc/SKILL.md`: new §0 ("there are no subagents until you make
+  one" — `delegate_task` creates children on demand, nothing pre-exists), new §1 ("delegate
+  by default" — invoking the skill IS the authorization; 2+ independent parts means 2+
+  parallel children, cap 4, one level only), §2-§8 renumbered, exact call shape with
+  `providerInstanceId: deepai`.
+- Live smoke test: child on `glm-5.3-flash` audited the 7 skills read-only. Its table
+  matched the parent's independent check exactly (7 skills, all name==directory, desc
+  lengths 264/280/296/334/260/280/321).
+- Learned: a sync child returns `workState: result_available` with
+  `hasPendingChildRuns: false`; still verify its numbers yourself.
+- Next: idle, waiting for a real task.

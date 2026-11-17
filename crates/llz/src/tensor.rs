@@ -133,6 +133,8 @@ impl Weight {
         }
     }
 
+    // Size accounting helper kept for tooling that reports stored bytes.
+    #[allow(dead_code)]
     pub fn bytes(&self) -> usize {
         match self {
             Weight::F32(v) => v.len() * 4,
@@ -174,8 +176,10 @@ impl Tensor {
         assert_eq!(raw.len(), expected, "tensor `{}` size mismatch", info.name);
         let w = match info.dtype {
             DType::F32 => Weight::F32(
-                raw.chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
                     .collect(),
             ),
             DType::F16 => Weight::F16(raw.to_vec()),
@@ -201,10 +205,10 @@ impl Tensor {
         match &self.w {
             Weight::F32(v) => out[..cols].copy_from_slice(&v[row * cols..row * cols + cols]),
             Weight::F16(v) => {
-                for i in 0..cols {
+                for (i, y) in out[..cols].iter_mut().enumerate() {
                     let o = row * cols * 2 + i * 2;
                     let h = u16::from_le_bytes([v[o], v[o + 1]]);
-                    out[i] = f16_to_f32(h);
+                    *y = f16_to_f32(h);
                 }
             }
             Weight::Q4_0(v) => {

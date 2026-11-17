@@ -9,6 +9,22 @@ pub const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 pub const QUF_MAGIC: &[u8; 4] = b"QUF1";
 pub const QUF_NO_RESIDUAL: u32 = u32::MAX;
 
+/// Fixed header before the metadata block: magic, version, tensor count,
+/// metadata count.
+pub const GGUF_HEADER_LEN: usize = 24;
+/// QUF keeps that header and adds the scheme, so its fixed part is four bytes
+/// longer. Named because copying metadata from the wrong offset does not fail
+/// loudly: it produces a container that reports success and cannot be read.
+pub const QUF_HEADER_LEN: usize = 28;
+
+/// How deep a metadata value may nest. An array's element type may itself be an
+/// array, and each level costs 12 bytes, so a crafted file can repeat that
+/// header tens of thousands of times inside a few hundred KB: 4000 levels (48 KB)
+/// was enough to exhaust the stack before this bound existed. Real GGUF metadata
+/// nests two deep at most (tokenizer tables), so this budget is generous and a
+/// chain past it is corruption, not a model.
+pub const MAX_VALUE_DEPTH: u32 = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DType {
     F32,
@@ -167,7 +183,13 @@ impl Value {
         }
     }
     pub fn as_u32(&self) -> Option<u32> {
+        // Every numeric type a file can carry: a value stored as u16 or i8 is
+        // legal GGUF, so it must not be invisible to the loader.
         match self {
+            Value::U8(v) => Some(*v as u32),
+            Value::I8(v) => Some(*v as u32),
+            Value::U16(v) => Some(*v as u32),
+            Value::I16(v) => Some(*v as u32),
             Value::U32(v) => Some(*v),
             Value::I32(v) => Some(*v as u32),
             Value::U64(v) => Some(*v as u32),
@@ -177,6 +199,10 @@ impl Value {
     }
     pub fn as_u64(&self) -> Option<u64> {
         match self {
+            Value::U8(v) => Some(*v as u64),
+            Value::I8(v) => Some(*v as u64),
+            Value::U16(v) => Some(*v as u64),
+            Value::I16(v) => Some(*v as u64),
             Value::U32(v) => Some(*v as u64),
             Value::I32(v) => Some(*v as u64),
             Value::U64(v) => Some(*v),
@@ -188,6 +214,10 @@ impl Value {
         match self {
             Value::F32(v) => Some(*v),
             Value::F64(v) => Some(*v as f32),
+            Value::U8(v) => Some(*v as f32),
+            Value::I8(v) => Some(*v as f32),
+            Value::U16(v) => Some(*v as f32),
+            Value::I16(v) => Some(*v as f32),
             Value::U32(v) => Some(*v as f32),
             Value::I32(v) => Some(*v as f32),
             _ => None,
@@ -231,10 +261,10 @@ impl TensorInfo {
 /// declared array length before any of it is read.
 fn value_min_bytes(ty: u32) -> usize {
     match ty {
-        0 | 1 | 7 => 1,        // u8, i8, bool
-        2 | 3 => 2,            // u16, i16
-        4 | 5 | 6 => 4,        // u32, i32, f32
-        8 | 10 | 11 | 12 => 8, // string length, u64, i64, f64
+        0..=1 | 7 => 1,        // u8, i8, bool
+        2..=3 => 2,            // u16, i16
+        4..=6 => 4,            // u32, i32, f32
+        8 | 10..=12 => 8,      // string length, u64, i64, f64
         9 => 12,               // array: element type + count
         _ => 1,                // unknown; value() rejects it anyway
     }
@@ -333,9 +363,9 @@ impl<'a> Cursor<'a> {
         Ok(s)
     }
     /// Returns `Err` instead of panicking or over-allocating: this parses
-    /// untrusted model files, so a bad type id or a lying element count must be
-    /// a clean error.
-    pub fn value(&mut self, ty: u32) -> Result<Value, String> {
+    /// untrusted model files, so a bad type id, a lying element count or a
+    /// nested-array chain must all be clean errors.
+    pub fn value(&mut self, ty: u32, depth: u32) -> Result<Value, String> {
         let v = match ty {
             0 => Value::U8(self.u8()?),
             1 => Value::I8(self.i8()?),
@@ -349,13 +379,23 @@ impl<'a> Cursor<'a> {
             9 => {
                 let elem_ty = self.u32()?;
                 let n = self.u64()? as usize;
+                // An array's element type may itself be an array, so the
+                // recursion below is driven by the file. Bound it: without this
+                // a 48 KB file of repeated type-9 headers took the process down
+                // with a stack overflow instead of returning an error.
+                if depth == 0 {
+                    return Err(format!(
+                        "metadata array nests deeper than {MAX_VALUE_DEPTH} levels at offset {}",
+                        self.pos
+                    ));
+                }
                 // A count is a claim about the file, not a budget: bound it by
                 // the smallest encoding of one element, and reserve only a
                 // page up front so a lying count cannot pre-allocate gigabytes.
                 self.sane_count(n, value_min_bytes(elem_ty), "metadata array element")?;
                 let mut out = Vec::with_capacity(n.min(4096));
                 for _ in 0..n {
-                    out.push(self.value(elem_ty)?);
+                    out.push(self.value(elem_ty, depth - 1)?);
                 }
                 Value::Array(out)
             }
@@ -414,13 +454,13 @@ impl Gguf {
         if Gguf::is_quf(&bytes) {
             return Gguf::parse_quf(bytes);
         }
-        if bytes.len() < 24 || &bytes[0..4] != GGUF_MAGIC {
+        if bytes.len() < GGUF_HEADER_LEN || &bytes[0..4] != GGUF_MAGIC {
             return Err("not a GGUF or QUF file (bad magic)".into());
         }
         let mut c = Cursor::new(&bytes);
         c.pos = 4;
         let version = c.u32()?;
-        if version < 2 || version > 3 {
+        if !(2..=3).contains(&version) {
             return Err(format!("unsupported GGUF version {version} (need 2 or 3)"));
         }
         let n_tensors = c.u64()? as usize;
@@ -436,7 +476,7 @@ impl Gguf {
         for _ in 0..n_kv {
             let key = c.string()?;
             let ty = c.u32()?;
-            let val = c.value(ty)?;
+            let val = c.value(ty, MAX_VALUE_DEPTH)?;
             kv.push((key, val));
         }
 
@@ -461,25 +501,37 @@ impl Gguf {
 
         let cursor_pos = c.pos;
         let mut g = Gguf { version, quf: None, kv, tensors, kv_end, data_start: 0, alignment: 32, bytes };
-        if let Some(v) = g.get("general.alignment") {
-            if let Some(a) = v.as_u64() {
-                // A divisor and a shift amount: zero divides, a value past the
-                // end of the file can only be corruption, and a non-power of two
-                // puts tensor data where no writer put it. Any power of two the
-                // file can hold is accepted, so a legitimately large alignment
-                // is not rejected by an arbitrary cap.
+        Gguf::finish_layout(&mut g, cursor_pos)?;
+        Ok(g)
+    }
+
+    /// Tail shared by both parsers: resolve `general.alignment`, then place
+    /// tensor data at the first aligned offset past the metadata.
+    ///
+    /// One implementation rather than two, because this is the arithmetic that
+    /// turns a file-declared number into an offset: two copies drift, and the
+    /// GGUF and QUF paths must not disagree about where data starts.
+    fn finish_layout(g: &mut Gguf, cursor_pos: usize) -> Result<(), String> {
+        // A divisor and a shift amount: zero divides, a value past the end of
+        // the file can only be corruption, and a non-power of two puts tensor
+        // data where no writer put it. Any power of two the file can hold is
+        // accepted, so a legitimately large alignment is not rejected by an
+        // arbitrary cap.
+        let alignment = match g.get("general.alignment").and_then(|v| v.as_u64()) {
+            Some(a) => {
                 let len = g.bytes.len() as u64;
                 if a == 0 || !a.is_power_of_two() || a > len {
                     return Err(format!(
                         "general.alignment {a} is not a power of two within the {len}-byte file"
                     ));
                 }
-                g.alignment = a as usize;
+                a as usize
             }
-        }
-        g.data_start = (cursor_pos + g.alignment - 1) / g.alignment * g.alignment;
-        Gguf::validate_layout(&g)?;
-        Ok(g)
+            None => g.alignment,
+        };
+        g.alignment = alignment;
+        g.data_start = cursor_pos.div_ceil(alignment) * alignment;
+        Gguf::validate_layout(g)
     }
 
     /// A tensor must lie inside the file and have dimensions its format can
@@ -512,7 +564,7 @@ impl Gguf {
                 // loader rejects the tensor itself with a clearer message.
                 continue;
             }
-            if t.dtype.is_block() && cols % 32 != 0 {
+            if t.dtype.is_block() && !cols.is_multiple_of(32) {
                 return Err(format!(
                     "tensor `{}` has {cols} columns, which {} cannot address (needs a multiple of 32)",
                     t.name,
@@ -537,7 +589,7 @@ impl Gguf {
     /// Read a `.quf` image: header with the scheme, GGUF metadata, then one
     /// record per weight listing both streams.
     fn parse_quf(bytes: Vec<u8>) -> Result<Gguf, String> {
-        if bytes.len() < 32 {
+        if bytes.len() < QUF_HEADER_LEN {
             return Err("not a QUF file (truncated header)".into());
         }
         let mut c = Cursor::new(&bytes);
@@ -557,7 +609,7 @@ impl Gguf {
         for _ in 0..n_kv {
             let key = c.string()?;
             let ty = c.u32()?;
-            kv.push((key, c.value(ty)?));
+            kv.push((key, c.value(ty, MAX_VALUE_DEPTH)?));
         }
         let kv_end = c.pos;
 
@@ -599,24 +651,7 @@ impl Gguf {
 
         let cursor_pos = c.pos;
         let mut g = Gguf { version: 3, quf: Some(scheme), kv, tensors, kv_end, data_start: 0, alignment: 32, bytes };
-        if let Some(v) = g.get("general.alignment") {
-            if let Some(a) = v.as_u64() {
-                // A divisor and a shift amount: zero divides, a value past the
-                // end of the file can only be corruption, and a non-power of two
-                // puts tensor data where no writer put it. Any power of two the
-                // file can hold is accepted, so a legitimately large alignment
-                // is not rejected by an arbitrary cap.
-                let len = g.bytes.len() as u64;
-                if a == 0 || !a.is_power_of_two() || a > len {
-                    return Err(format!(
-                        "general.alignment {a} is not a power of two within the {len}-byte file"
-                    ));
-                }
-                g.alignment = a as usize;
-            }
-        }
-        g.data_start = (cursor_pos + g.alignment - 1) / g.alignment * g.alignment;
-        Gguf::validate_layout(&g)?;
+        Gguf::finish_layout(&mut g, cursor_pos)?;
         Ok(g)
     }
 
@@ -657,5 +692,70 @@ impl Gguf {
             *m.entry(t.dtype.name()).or_insert(0) += 1;
         }
         m
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One metadata key whose value is `depth` arrays nested one inside the
+    /// next: each level is a 12-byte (element type, count) header. This is the
+    /// shape that aborted the loader with a stack overflow, in a file small
+    /// enough to look harmless.
+    fn nested_array_gguf(depth: usize) -> Vec<u8> {
+        let key = b"general.architecture";
+        let mut b = Vec::new();
+        b.extend_from_slice(GGUF_MAGIC);
+        b.extend_from_slice(&3u32.to_le_bytes()); // version
+        b.extend_from_slice(&0u64.to_le_bytes()); // tensor count
+        b.extend_from_slice(&1u64.to_le_bytes()); // kv count
+        b.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        b.extend_from_slice(key);
+        b.extend_from_slice(&9u32.to_le_bytes()); // metadata type: array
+        for _ in 0..depth {
+            b.extend_from_slice(&9u32.to_le_bytes()); // array of ...
+            b.extend_from_slice(&1u64.to_le_bytes()); // ... exactly one ...
+        }
+        b.extend_from_slice(&0u32.to_le_bytes()); // innermost array of u8
+        b.extend_from_slice(&1u64.to_le_bytes()); // exactly one
+        b.push(7);
+        b
+    }
+
+    #[test]
+    fn deep_metadata_nesting_is_an_error_not_a_crash() {
+        // 100_000 levels is 1.2 MB of bytes that parse as a valid header. Before
+        // the depth bound this took the process down: "has overflowed its stack".
+        let err = match Gguf::parse(nested_array_gguf(100_000)) {
+            Ok(_) => panic!("deeply nested metadata parsed instead of being rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("nests deeper"),
+            "error should name the nesting limit, got: {err}"
+        );
+    }
+
+    #[test]
+    fn shallow_metadata_nesting_still_parses() {
+        // Two levels is what a real tokenizer table uses; it must still load.
+        let g = match Gguf::parse(nested_array_gguf(2)) {
+            Ok(g) => g,
+            Err(e) => panic!("legal nesting was rejected: {e}"),
+        };
+        assert_eq!(g.tensors.len(), 0);
+        assert!(matches!(g.get("general.architecture"), Some(Value::Array(_))));
+    }
+
+    #[test]
+    fn every_numeric_metadata_type_is_readable() {
+        // A u16 or i8 value is legal GGUF; the accessors used to return None for
+        // it, which made such a field silently invisible to the loader.
+        assert_eq!(Value::U16(48).as_u64(), Some(48));
+        assert_eq!(Value::I16(48).as_u32(), Some(48));
+        assert_eq!(Value::I8(3).as_f32(), Some(3.0));
+        assert_eq!(Value::U8(4).as_u64(), Some(4));
+        assert_eq!(Value::Str("x".into()).as_u32(), None);
     }
 }

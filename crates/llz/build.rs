@@ -13,8 +13,15 @@ fn main() {
     let lib = lib_dir.join("llz_kernels.lib");
     let archive = lib_dir.join("libllz_kernels.a");
 
-    println!("cargo:rerun-if-changed=../../kernels/src");
-    println!("cargo:rerun-if-changed=../../kernels/build.zig");
+    // Absolute paths, not `../../kernels/...`. A relative path looks identical
+    // before and after the checkout moves, so moving the repository left cargo
+    // replaying a cached `link-search` line that pointed at the old absolute
+    // location: the link then failed with "cannot open input file
+    // llz_kernels.lib" and nothing in the build said why. Recording the resolved
+    // path puts the real location in the fingerprint, so a move reruns this
+    // script instead of reusing a stale answer.
+    println!("cargo:rerun-if-changed={}", kernels.join("src").display());
+    println!("cargo:rerun-if-changed={}", kernels.join("build.zig").display());
     println!("cargo:rerun-if-env-changed=LLZ_ZIG");
     println!("cargo:rerun-if-env-changed=LLZ_SKIP_KERNEL_BUILD");
 

@@ -170,6 +170,9 @@ pub struct Plan {
     pub threads: usize,
     pub fused_qkv: bool,
     pub fused_swiglu: bool,
+    // plan field the Goose compiler emits; the current runner prefetches
+    // unconditionally, so it is parsed and carried but not read yet.
+    #[allow(dead_code)]
     pub prefetch: bool,
     pub ops: usize,
     pub source: String,
@@ -217,12 +220,17 @@ impl Plan {
 }
 
 /// Which backend actually computes a layer.
+// Names the two compute legs the plan schedules between; the runner still
+// takes the CPU path only, so the enum is kept for the Goose schedule.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     Cpu,
     Gpu,
 }
 
+// one-line architecture summary for plan/log headers, bound by name in Goose
+#[allow(dead_code)]
 pub fn describe_gguf_arch(g: &Gguf) -> String {
     format!("{} ({})", g.arch(), g.str("general.name").unwrap_or("unnamed"))
 }

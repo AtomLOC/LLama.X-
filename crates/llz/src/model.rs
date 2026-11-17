@@ -27,6 +27,8 @@ pub struct Config {
     pub params: u64,
     pub dtype: DType,
     pub bos: u32,
+    // Kept as model metadata for tooling; the tokenizer carries its own eos id.
+    #[allow(dead_code)]
     pub eos: u32,
 }
 
@@ -51,14 +53,12 @@ impl Config {
             .unwrap_or(0);
 
         let mut params: u64 = 0;
-        let mut bytes: u64 = 0;
         for t in &g.tensors {
             // A QUF pair stores the same weights twice; count the base stream.
             if t.name.ends_with(RES_SUFFIX) {
                 continue;
             }
             params += t.dims.iter().product::<u64>();
-            bytes += (t.dtype.row_bytes(t.cols()) * t.rows()) as u64;
         }
         let first = g.tensors.first().map(|t| t.dtype).unwrap_or(DType::F32);
         let dtype = g
@@ -229,6 +229,8 @@ impl Model {
             .unwrap_or_else(|| panic!("model is missing tensor `{name}`"))
     }
 
+    // Introspection helper kept as part of the tensor-map API surface.
+    #[allow(dead_code)]
     pub fn has(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
     }
@@ -803,6 +805,8 @@ impl Runner {
     }
 
     /// Mean logit magnitude of the last forward pass, used by the tests.
+    // Debug/diagnostic helper kept for logit sanity checks.
+    #[allow(dead_code)]
     pub fn logit_checksum(&self) -> f64 {
         self.s.logits.iter().map(|v| *v as f64).sum::<f64>() / self.s.logits.len().max(1) as f64
     }

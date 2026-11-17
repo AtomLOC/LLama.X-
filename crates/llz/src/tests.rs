@@ -114,8 +114,10 @@ fn gguf_header_and_tensor_are_parsed() {
     assert_eq!(t.rows(), 1);
     let bytes = g.tensor_bytes(t);
     let v: Vec<f32> = bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect();
     assert_eq!(v, vec![1.0, 2.0, 3.0, 4.0]);
     assert!(matches!(g.get("general.architecture"), Some(Value::Str(_))));
@@ -360,7 +362,7 @@ fn quantized_gemv_matches_dequantized_reference() {
 
     // reference: dequantize the stored weights, dot with the same input
     let mut mag = 0.0f32;
-    for r in 0..rows {
+    for (r, yr) in y.iter().enumerate() {
         let row = t.row_f32(r);
         let mut acc = 0.0f32;
         for c in 0..cols {
@@ -368,9 +370,9 @@ fn quantized_gemv_matches_dequantized_reference() {
             mag += (row[c] * x[c]).abs();
         }
         assert!(
-            (y[r] - acc).abs() <= 0.02 * (mag / rows as f32) * cols as f32 + 1e-2,
+            (*yr - acc).abs() <= 0.02 * (mag / rows as f32) * cols as f32 + 1e-2,
             "row {r}: {} vs {acc}",
-            y[r]
+            *yr
         );
     }
 }
@@ -453,10 +455,10 @@ fn quf_pair_refines_its_base_and_base_only_matches_it() {
     let mut scratch = vec![0u8; cols / 32 * 34];
     cpu.gemv(&t, &x, &mut y, &mut scratch);
     let mut worst = 0.0f32;
-    for r in 0..rows {
+    for (r, yr) in y.iter().enumerate() {
         let row = t.row_f32(r);
         let acc: f32 = row.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
-        worst = worst.max((y[r] - acc).abs());
+        worst = worst.max((*yr - acc).abs());
     }
     assert!(worst < 0.05, "fused gemv off by {worst}");
 

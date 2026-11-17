@@ -10,6 +10,9 @@ use std::ffi::c_void;
 
 pub const CL_DEVICE_TYPE_GPU: u64 = 1 << 2;
 
+// CL_DEVICE_TYPE selector bits, kept next to the GPU query used below so a
+// CPU/accelerator enumeration can be added without re-deriving the values.
+#[allow(dead_code)]
 const CL_DEVICE_TYPE: u32 = 0x1000;
 const CL_DEVICE_MAX_COMPUTE_UNITS: u32 = 0x1002;
 const CL_DEVICE_MAX_CLOCK_FREQUENCY: u32 = 0x100C;
@@ -26,12 +29,17 @@ const CL_MEM_COPY_HOST_PTR: u64 = 1 << 5;
 #[derive(Debug, Clone)]
 pub struct ClDevice {
     pub name: String,
+    // vendor/is_gpu/fp16 are reported by device selection but not consumed by
+    // the current iGPU-only path; they stay so the planner can use them.
+    #[allow(dead_code)]
     pub vendor: String,
     pub version: String,
     pub compute_units: u32,
     pub clock_mhz: u32,
     pub global_mem: u64,
+    #[allow(dead_code)]
     pub is_gpu: bool,
+    #[allow(dead_code)]
     pub fp16: bool,
 }
 
@@ -216,6 +224,8 @@ __kernel void gemv_q4_0(__global const uchar* w, __global const uchar* xq, __glo
 pub struct OpenCl {
     f: Fns,
     devices: Vec<ClDevice>,
+    // kept for the platform accessor below (context creation is platform-wide)
+    #[allow(dead_code)]
     platform: *mut c_void,
     device: *mut c_void,
     context: *mut c_void,
@@ -328,9 +338,11 @@ impl OpenCl {
             };
             if rc == 0 {
                 compiled = true;
-                k_gemv_f32 = unsafe { (f.clCreateKernel)(program, b"gemv_f32\0".as_ptr() as *const i8, &mut err) };
+                // `.cast()` rather than `as`: c_char is i8 on Windows and u8 on
+                // some other targets, while the fn pointer takes *const i8.
+                k_gemv_f32 = unsafe { (f.clCreateKernel)(program, c"gemv_f32".as_ptr().cast(), &mut err) };
                 k_gemv_q4_0 =
-                    unsafe { (f.clCreateKernel)(program, b"gemv_q4_0\0".as_ptr() as *const i8, &mut err) };
+                    unsafe { (f.clCreateKernel)(program, c"gemv_q4_0".as_ptr().cast(), &mut err) };
             } else {
                 let mut len = 0usize;
                 unsafe {
@@ -380,6 +392,8 @@ impl OpenCl {
         &self.devices
     }
 
+    // platform handle, for a future per-platform device/context query
+    #[allow(dead_code)]
     pub fn platform(&self) -> *mut c_void {
         self.platform
     }
@@ -409,6 +423,8 @@ impl OpenCl {
     }
 
     /// y = W * x on the iGPU with f32 weights.
+    // f32 GEMV is wired for Goose's schedule; the CLI path only uses gemv_q4_0.
+    #[allow(dead_code)]
     pub fn gemv_f32(&mut self, w: &[f32], x: &[f32], y: &mut [f32]) {
         assert!(self.compiled, "OpenCL program not built");
         let n_out = y.len();

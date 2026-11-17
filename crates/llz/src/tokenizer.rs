@@ -66,6 +66,8 @@ impl Tokenizer {
         })
     }
 
+    // Public accessor kept for tooling that reports the vocab table size.
+    #[allow(dead_code)]
     pub fn vocab_size(&self) -> usize {
         self.id_to_piece.len()
     }
@@ -179,8 +181,9 @@ impl Tokenizer {
         let mut buf = String::new();
         for b in text.bytes() {
             let c = b as char;
-            // gpt2 byte-to-unicode: printable ranges map to themselves
-            let mapped = if (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255) {
+            // gpt2 byte-to-unicode: printable ranges map to themselves; note the
+            // 173 gap (0xAD soft hyphen) between the second and third ranges.
+            let mapped = if (33..=126).contains(&b) || (161..=172).contains(&b) || b >= 174 {
                 c
             } else {
                 let n = b as u32;
