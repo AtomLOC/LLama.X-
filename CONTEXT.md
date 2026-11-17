@@ -1,6 +1,6 @@
 # CONTEXT
 
-_Updated: 2026-11-17 03:35 · commits 31cb987, 7af4f00 · turn 7 (argon)_
+_Updated: 2026-11-17 04:20 · commits 31cb987, 7af4f00, 5804b5f, 8c35b53 · turn 7 (argon)_
 
 ## State — what is true right now
 
@@ -76,6 +76,12 @@ Windows, models from `models/`, 3 runs each, median then best, warmup excluded.
 | SmolLM-135M Q4_0 decode, t3 | 31cb987 | 211.98 (5.8%) | tok/s | same |
 | SmolLM-135M Q4_0 decode, t4 | 31cb987 | **241.73** (10.2%) | tok/s | same |
 | SmolLM-135M Q4_0 decode, t6 | 31cb987 | 192.58 (21.1%, noise) | tok/s | same |
+| SmolLM-135M Q4_0 decode, t4, spin 100 (now default) | 8c35b53 | 234.74 (14.8%) | tok/s | `tools/bench_matrix.py --threads 4,6 --env LLZ_SPIN=100,20000 --rounds 6` |
+| SmolLM-135M Q4_0 decode, t6, spin 100 (now default) | 8c35b53 | 217.80 (22.8%; min 176.69) | tok/s | same |
+| **SmolLM-135M Q4_0 decode, t6, spin 20000 (old default)** | 8c35b53 | 178.52 (57.1%; min 103.44) | tok/s | same |
+| **CPU-seconds per 64 tokens, t6, spin 20000 (old)** | 8c35b53 | 3.27 (78.0%) | cpu-s | `--metric cpu --threads 6 --env LLZ_SPIN=100,20000 --rounds 6` |
+| **CPU-seconds per 64 tokens, t6, spin 100 (new default)** | 8c35b53 | **1.445** (20.5%) | cpu-s | same |
+| CPU-seconds per 64 tokens, t4 (both spin values) | 8c35b53 | 1.17 | cpu-s | same |
 | Q4_0 GEMV 16384x4096, 6 threads | 8ea3654 | 0.975 (0.887–1.637) | ms | same |
 | Q4_0 GEMV scalar reference, same matrix | 8ea3654 | 46.88 | ms | same |
 | `build.sh` full gate (warm) | 8ea3654 | 33 | s | `./build.sh` |
@@ -92,10 +98,15 @@ Noise notes that future measurement must respect:
   "regression" (median 20.68 ms vs 12.71 target) became 10.58 ms on an idle host — a 2x error from
   one concurrent loop. A third loop (`t3code`) also started this turn. The early numbers above are
   therefore a floor: the same 1-thread GEMV measured 2.70 ms under load and 2.087 ms quiet.
-- **Threading knee confirmed at 4 threads:** 1→4 threads is 141 → 242 tok/s (1.71x), real beyond the
-  spread. 5–6 threads is 192–228 with a 21% spread — *unresolved*, not a regression. Resolving it
-  needs `--rounds 8+` on an otherwise idle box, and the likely mechanisms (chunk count, pool
-  barrier cost, 4 fast + 2 E-core split) are listed under Open threads.
+- **Threading knee:** 1→4 threads is 141 → 242 tok/s (real). The 5–6 thread region is now
+  **partly resolved**: at 6 threads the same 64 tokens cost **3.27 cpu-s with the old 20k spin budget
+  and 1.445 cpu-s with 100** — the excess was idle spin, not kernel work. Wall-clock is unchanged to
+  better (t6 median 178.5 → 217.8, minimum 103.4 → 176.7), so the shorter spin is kept as the default
+  (`LLZ_SPIN` overrides). `LLZ_CHUNKS` was swept too (1/4/8/16): the default 4 already wins at t4
+  within noise — do not retry it.
+- **Why CPU-seconds, not wall:** three agent loops share this box, and wall samples for one config
+  ranged 26–221 tok/s in a single run. `--metric cpu` reads GetProcessTimes (POSIX: getrusage) for the
+  child, so contention shows up as spread in wall but barely moves this. Use it for any A/B here.
 
 ## Security ledger
 
@@ -124,10 +135,14 @@ Noise notes that future measurement must respect:
 - [x] ~~Re-run `./build.sh` once Device Guard allows newly linked binaries~~ — done 03:28: exit 0,
   ABI CHECK OK, 18 tests.
 - [x] ~~Commit the turn's work~~ — `31cb987` (fixes) and `7af4f00` (bench matrix).
-- [ ] **Resolve the 5–6 thread region** with `--rounds 8+` on an idle box before claiming anything.
-  Candidate mechanisms, in the order worth measuring: chunk count (`LLZ_CHUNKS`, `LLZ_PAR_THRESHOLD`
-  env knobs already exist in `Cpu::new`), pool barrier spin cost at higher thread counts, and a
-  4-fast/2-E-core split on this Core 7. Measure with `bench_matrix.py`, not by eye.
+- [x] ~~Resolve the 5–6 thread region~~ — 6-thread CPU cost 3.27 → 1.445 cpu-s by cutting the idle
+  spin budget to 100 (`8c35b53`); `LLZ_CHUNKS` swept and left at 4.
+- [ ] **The remaining 6-thread wall-clock question** still needs an idle box: with the spin fix the t6
+  median (217.8) is close to t4 (234.7) but both spreads are 15–23%. Only worth doing when the other
+  agent loops are quiet; use `--metric cpu` to keep the comparison honest.
+- [ ] **Prefill is now the weaker half** (216.7 tok/s vs 242 decode at t4): it is one dispatch per
+  layer with no reuse, so it is probably the same spin/barrier issue at a larger grain — profile
+  before touching it.
 - [ ] **README perf campaign** — README says 231.9 tok/s Q4_0 t4 and 1.6 ms / 80.6 GFLOPS at 6
   threads; the quiet-box medians here are 241.7 tok/s and 0.752 ms. The README is now conservative
   rather than wrong; re-measure before editing either way.
@@ -147,15 +162,29 @@ Noise notes that future measurement must respect:
 
 ## Next best action
 
-1. **Resolve 5–6 threads** with `python tools/bench_matrix.py --threads 1,4,5,6 --rounds 8` on an
-   idle box, then attack the knee with one change at a time (`LLZ_CHUNKS` first — it is already a
-   knob, so it costs nothing to test).
-2. Extend `tools/fuzz_gguf.py` to the QUF reader (currently the loader engine only feeds GGUF
-   seeds) and raise `--cases` in a `build.sh` step.
-3. Then a fresh Sailfish round on the Q4_0 GEMV inner loop, with the 1-thread row as the instrument
-   (2.087 ms quiet, 1.3%-class stability).
+1. **Prefill is now the weaker half of decode** (216.7 vs 242 tok/s at t4): one dispatch per layer with
+   no reuse, so the same barrier/spin cost is paid at a bigger grain. Profile it (`--field prefill` in
+   `bench_matrix.py`) and try one change — then re-measure with `--metric cpu`.
+2. Extend `tools/fuzz_gguf.py` to the QUF writer (`quf build` on hostile input, not just the reader)
+   and raise `--cases` in a `build.sh` step.
+3. Then a fresh Sailfish round on the Q4_0 GEMV inner loop, with the 1-thread row as the instrument.
 
 ## Log — append only, newest first
+
+### 2026-11-17 04:20 — perf round: idle spin cut 20k → 100, and a QUF fuzz pass
+- Changed: `crates/llz/src/backend/cpu.rs` (`DEFAULT_SPIN` 20_000 → 100, `LLZ_SPIN` override),
+  `tools/bench_matrix.py` (`--metric cpu` via GetProcessTimes/getrusage, `--env KEY=v1,v2` knob sweep).
+- Ran: `--engine all` 150 cases → 0 failures; loader 818 → 0; goose 403 → 0; plan 9 → 0; QUF seeds
+  318 → 0. Chunk sweep (1/4/8/16) → default 4 already best, left alone. Spin sweep → t6 3.27 → 1.445
+  cpu-s (−56%), t6 wall min 103 → 177 tok/s. `./build.sh` → exit 0, ABI OK, 18 tests, budget 3.93%;
+  clippy → exit 0.
+- Committed: `8c35b53`.
+- Learned: (1) wall-clock on this box cannot resolve a 10% effect — one config ranged 26–221 tok/s in
+  five samples — while CPU-seconds for the same fixed job stayed within 20%, so that is the A/B
+  instrument now; (2) the 6-thread "regression" was real but was *idle spin*, not kernel work: the
+  workers burned 2x the CPU waiting for stragglers; (3) `LLZ_CHUNKS` is a dead end, recorded so
+  nobody re-tries it.
+- Next: prefill is now the weaker half — profile it before changing anything.
 
 ### 2026-11-17 03:35 — turn 7 (cont.): SEC-5, gate re-verified, two commits
 - Changed: `crates/llz/src/json.rs` (depth-bound `parse_val` at 64 + two tests), `tools/fuzz_gguf.py`
