@@ -36,6 +36,25 @@ fn best_of<F: FnMut()>(reps: usize, mut f: F) -> f64 {
     best
 }
 
+/// Best-of over two workloads measured in the **same** pass.
+///
+/// Running one variant to completion and then the other measures the order, not
+/// the code: the first variant pays the cold pass over the weight buffer and any
+/// page-cache miss, and on a 36 MiB matrix that was worth more than the effect
+/// being looked for. Alternating means both see the same thermal and cache state.
+fn best_of_pair<A: FnMut(), B: FnMut()>(reps: usize, mut a: A, mut b: B) -> (f64, f64) {
+    let (mut best_a, mut best_b) = (f64::INFINITY, f64::INFINITY);
+    for _ in 0..reps {
+        let t = Instant::now();
+        a();
+        best_a = best_a.min(t.elapsed().as_secs_f64());
+        let t = Instant::now();
+        b();
+        best_b = best_b.min(t.elapsed().as_secs_f64());
+    }
+    (best_a, best_b)
+}
+
 /// QUF12R GEMV: the two-stream pair, one thread and N threads, on the same
 /// matrix shape as the Q4_0 benchmark so bytes/s and ns per block compare
 /// directly. This is the instrument for the pair's kernel cost.
@@ -105,11 +124,44 @@ pub fn kernels_sized(threads: usize, with_gpu: bool, rows: usize, cols: usize) -
     let mut scratch = vec![0u8; cols / 32 * 34];
 
     let cpu1 = Cpu::new(1);
-    let ms1 = best_of(5, || cpu1.gemv(&t, &x, &mut y, &mut scratch)) * 1000.0;
-
     let cpun = Cpu::new(threads);
     let mut yn = vec![0.0f32; rows];
-    let msn = best_of(5, || cpun.gemv(&t, &x, &mut yn, &mut scratch)) * 1000.0;
+
+    // Prefill batching exists for the bandwidth-bound regime, so the pair is
+    // measured **alternating** with the single-token path rather than after it.
+    // Measured sequentially, the first variant paid the cold pass over a 36 MiB
+    // weight buffer and the pair appeared 3.7x faster than single - beyond the
+    // 2x that halving weight traffic can explain, which is what flagged the bias.
+    let x2: Vec<f32> = (0..cols).map(|_| rng(&mut seed)).collect();
+    let mut y2 = vec![0.0f32; rows];
+    let mut scratch_s = vec![0u8; cols / 32 * 34];
+    let mut scratch_p = vec![0u8; cols / 32 * 34];
+    let mut scratch_p2 = vec![0u8; cols / 32 * 34];
+    // Separate output buffers per variant: an interleaved loop holds both
+    // closures alive, so they cannot share a mutable borrow.
+    let mut y1s = vec![0.0f32; rows];
+    let mut yns = vec![0.0f32; rows];
+    let mut yp1a = vec![0.0f32; rows];
+    let mut yp1b = vec![0.0f32; rows];
+    let mut ypna = vec![0.0f32; rows];
+    let mut ypnb = vec![0.0f32; rows];
+    let (single_1t, pair_1t) = best_of_pair(
+        5,
+        || cpu1.gemv(&t, &x, &mut y1s, &mut scratch_s),
+        || cpu1.gemv_pair(&t, &x, &x2, &mut yp1a, &mut yp1b, &mut scratch_p, &mut scratch_p2),
+    );
+    let (single_nt, pair_nt) = best_of_pair(
+        5,
+        || cpun.gemv(&t, &x, &mut yns, &mut scratch_s),
+        || cpun.gemv_pair(&t, &x, &x2, &mut ypna, &mut ypnb, &mut scratch_p, &mut scratch_p2),
+    );
+    let ms1 = single_1t * 1000.0;
+    let msn = single_nt * 1000.0;
+    let ms_pair1 = pair_1t * 1000.0;
+    let ms_pairn = pair_nt * 1000.0;
+    y.copy_from_slice(&y1s);
+    yn.copy_from_slice(&yns);
+
     let mut max_err_par = 0.0f32;
     for i in 0..rows {
         max_err_par = max_err_par.max((yn[i] - y[i]).abs());
@@ -149,6 +201,37 @@ pub fn kernels_sized(threads: usize, with_gpu: bool, rows: usize, cols: usize) -
         gflops: flops / msn / 1e6,
         speedup: ms_ref / msn,
         max_err: max_err_par,
+    });
+
+    // Prefill batching: two activation rows against one weight stream. `ms` is
+    // per token (half the wall time of the pair), so it compares directly with
+    // the single-token rows above. The pair must also reproduce the single-token
+    // results exactly, which is why `max_err` here is a hard equality check and
+    // not a tolerance.
+    let mut pair_err = 0.0f32;
+    // Compare against the 1-thread single-token results for both tokens, which
+    // the interleaved loop overwrote, so the equality check is real.
+    cpu1.gemv(&t, &x, &mut y, &mut scratch);
+    cpu1.gemv(&t, &x2, &mut y2, &mut scratch_p2);
+    let mut ya = vec![0.0f32; rows];
+    let mut yb = vec![0.0f32; rows];
+    cpu1.gemv_pair(&t, &x, &x2, &mut ya, &mut yb, &mut scratch_p, &mut scratch_p2);
+    for i in 0..rows {
+        pair_err = pair_err.max((ya[i] - y[i]).abs()).max((yb[i] - y2[i]).abs());
+    }
+    out.push(KernelRow {
+        label: "zig pair (2 tokens), 1 thread".into(),
+        ms: ms_pair1 / 2.0,
+        gflops: flops / (ms_pair1 / 2.0) / 1e6,
+        speedup: ms_ref / (ms_pair1 / 2.0),
+        max_err: pair_err,
+    });
+    out.push(KernelRow {
+        label: format!("zig pair (2 tokens), {threads} threads"),
+        ms: ms_pairn / 2.0,
+        gflops: flops / (ms_pairn / 2.0) / 1e6,
+        speedup: ms_ref / (ms_pairn / 2.0),
+        max_err: pair_err,
     });
 
     if with_gpu {

@@ -45,6 +45,24 @@ mod ffi {
         );
         pub fn llz_gemv_q4_0(w: *const u8, xq8: *const u8, y: *mut f32, n_out: usize, k: usize);
         pub fn llz_gemv_q8_0(w: *const u8, xq8: *const u8, y: *mut f32, n_out: usize, k: usize);
+        pub fn llz_gemv_q4_0_pair(
+            w: *const u8,
+            xq8a: *const u8,
+            xq8b: *const u8,
+            ya: *mut f32,
+            yb: *mut f32,
+            n_out: usize,
+            k: usize,
+        );
+        pub fn llz_gemv_q8_0_pair(
+            w: *const u8,
+            xq8a: *const u8,
+            xq8b: *const u8,
+            ya: *mut f32,
+            yb: *mut f32,
+            n_out: usize,
+            k: usize,
+        );
         pub fn llz_gemv_f32(w: *const f32, x: *const f32, y: *mut f32, n_out: usize, k: usize);
         pub fn llz_gemv_f16(w: *const u8, x: *const f32, y: *mut f32, n_out: usize, k: usize);
         pub fn llz_rmsnorm(x: *const f32, w: *const f32, out: *mut f32, n: usize, eps: f32);
@@ -217,6 +235,10 @@ pub struct Task {
     pub k: usize,
     /// QUF scheme id for kind 6; unused otherwise.
     pub aux: u8,
+    /// Second activation/output pair for the paired kernels (kinds 10/11).
+    /// Zero on every single-token task.
+    pub x2: usize,
+    pub y2: usize,
 }
 
 impl Task {
@@ -229,6 +251,24 @@ impl Task {
             3 => ffi::llz_gemv_f16(self.w as *const u8, self.x as *const f32, self.y as *mut f32, self.rows, self.k),
             4 => ffi::llz_gemv_q2_0(self.w as *const u8, self.x as *const u8, self.y as *mut f32, self.rows, self.k),
             5 => ffi::llz_gemv_q3_0(self.w as *const u8, self.x as *const u8, self.y as *mut f32, self.rows, self.k),
+            10 => ffi::llz_gemv_q4_0_pair(
+                self.w as *const u8,
+                self.x as *const u8,
+                self.x2 as *const u8,
+                self.y as *mut f32,
+                self.y2 as *mut f32,
+                self.rows,
+                self.k,
+            ),
+            11 => ffi::llz_gemv_q8_0_pair(
+                self.w as *const u8,
+                self.x as *const u8,
+                self.x2 as *const u8,
+                self.y as *mut f32,
+                self.y2 as *mut f32,
+                self.rows,
+                self.k,
+            ),
             _ => ffi::llz_gemv_quf(
                 self.w as *const u8,
                 self.w2 as *const u8,
@@ -621,6 +661,111 @@ impl Cpu {
         }
     }
 
+    /// `y = W * x` for **two** activation rows against one weight stream, for
+    /// prefill. Same output as two `gemv` calls, half the weight traffic: the
+    /// weights are read once for both tokens instead of once per token.
+    ///
+    /// Only Q4_0 and Q8_0 have paired kernels; anything else falls back to two
+    /// single dispatches, which is slower but correct, so a caller never has to
+    /// ask what a tensor is quantized as.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_pair(
+        &self,
+        w: &Tensor,
+        xa: &[f32],
+        xb: &[f32],
+        ya: &mut [f32],
+        yb: &mut [f32],
+        sa: &mut [u8],
+        sb: &mut [u8],
+    ) {
+        assert_eq!(xa.len(), w.cols, "gemv_pair input width (a)");
+        assert_eq!(xb.len(), w.cols, "gemv_pair input width (b)");
+        assert!(ya.len() >= w.rows, "gemv_pair output rows (a)");
+        assert!(yb.len() >= w.rows, "gemv_pair output rows (b)");
+        let kind = match w.w.dtype() {
+            DType::Q4_0 => Some(KKind::Q4_0),
+            DType::Q8_0 => Some(KKind::Q8_0),
+            _ => None,
+        };
+        let Some(kind) = kind else {
+            self.gemv(w, xa, ya, sa);
+            self.gemv(w, xb, yb, sb);
+            return;
+        };
+        let qbytes = w.cols / 32 * 34;
+        assert!(sa.len() >= qbytes && sb.len() >= qbytes, "q8 scratch too small");
+        unsafe {
+            ffi::llz_quantize_q8_0(xa.as_ptr(), sa.as_mut_ptr(), w.cols);
+            ffi::llz_quantize_q8_0(xb.as_ptr(), sb.as_mut_ptr(), w.cols);
+        }
+        let raw = w.w.raw().expect("raw blocks");
+        self.dispatch_pair(
+            raw.as_ptr() as usize,
+            sa.as_ptr() as usize,
+            sb.as_ptr() as usize,
+            ya.as_mut_ptr() as usize,
+            yb.as_mut_ptr() as usize,
+            w.rows,
+            w.cols,
+            kind,
+        );
+    }
+
+    /// Row-split a paired GEMV across the pool. The split is identical to
+    /// `dispatch`, so a paired call and its two single calls bind the same rows
+    /// to the same threads and stay bit-comparable.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_pair(
+        &self,
+        w: usize,
+        xa: usize,
+        xb: usize,
+        ya: usize,
+        yb: usize,
+        n_out: usize,
+        k: usize,
+        kind: KKind,
+    ) {
+        let pair_kind = match kind {
+            KKind::Q4_0 => 10u8,
+            KKind::Q8_0 => 11u8,
+            _ => unreachable!("gemv_pair only dispatches paired kinds"),
+        };
+        let rb = kind.block_bytes(k);
+        let work = n_out.saturating_mul(k);
+        let want = if work < self.par_threshold { 1 } else { self.threads };
+        let chunks = (want * self.chunks_per_thread).min(n_out).clamp(1, MAX_TASKS);
+        if chunks == 1 {
+            let t = Task { kind: pair_kind, w, w2: 0, x: xa, y: ya, rows: n_out, k, aux: 0, x2: xb, y2: yb };
+            unsafe { t.run() };
+            return;
+        }
+        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0 }; MAX_TASKS];
+        let mut count = 0usize;
+        for i in 0..chunks {
+            let row0 = n_out * i / chunks;
+            let row1 = n_out * (i + 1) / chunks;
+            if row1 <= row0 {
+                continue;
+            }
+            tasks[count] = Task {
+                kind: pair_kind,
+                w: (w as *const u8).wrapping_add(row0 * rb) as usize,
+                w2: 0,
+                x: xa,
+                y: (ya as *mut f32).wrapping_add(row0) as usize,
+                rows: row1 - row0,
+                k,
+                aux: 0,
+                x2: xb,
+                y2: (yb as *mut f32).wrapping_add(row0) as usize,
+            };
+            count += 1;
+        }
+        self.dispatch_tasks(&tasks[..count]);
+    }
+
     pub fn is_quantized(&self, w: &Tensor) -> bool {
         matches!(
             w.w,
@@ -633,11 +778,11 @@ impl Cpu {
         let want = if work < self.par_threshold { 1 } else { self.threads };
         let chunks = (want * self.chunks_per_thread).min(n_out).clamp(1, MAX_TASKS);
         if chunks == 1 {
-            let t = Task { kind: kind.id(), w, w2: 0, x, y, rows: n_out, k, aux: 0 };
+            let t = Task { kind: kind.id(), w, w2: 0, x, y, rows: n_out, k, aux: 0, x2: 0, y2: 0 };
             unsafe { t.run() };
             return;
         }
-        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0 }; MAX_TASKS];
+        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0 }; MAX_TASKS];
         let mut count = 0usize;
         for i in 0..chunks {
             let row0 = n_out * i / chunks;
@@ -663,6 +808,8 @@ impl Cpu {
                 rows,
                 k,
                 aux: 0,
+                x2: 0,
+                y2: 0,
             };
             count += 1;
         }
@@ -705,13 +852,15 @@ impl Cpu {
                 rows: n_out,
                 k,
                 aux: scheme.id() as u8,
+                x2: 0,
+                y2: 0,
             };
             unsafe { t.run() }
             return;
         }
         let bstride = k / 32 * block_bytes(base_dtype);
         let rstride = k / 32 * block_bytes(scheme.res());
-        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0 }; MAX_TASKS];
+        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0 }; MAX_TASKS];
         let mut count = 0usize;
         for i in 0..chunks {
             let row0 = n_out * i / chunks;
@@ -728,6 +877,8 @@ impl Cpu {
                 rows: row1 - row0,
                 k,
                 aux: scheme.id() as u8,
+                x2: 0,
+                y2: 0,
             };
             count += 1;
         }

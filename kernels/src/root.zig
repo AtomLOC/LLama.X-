@@ -82,6 +82,32 @@ export fn llz_gemv_q8_0(w: [*]const u8, xq8: [*]const u8, y: [*]f32, n_out: usiz
     gemv.gemvQ8_0(w, xq8, y, n_out, k);
 }
 
+/// Two activations against one weight stream. Bit-identical per token to calling
+/// `llz_gemv_q4_0` twice, with half the weight traffic.
+export fn llz_gemv_q4_0_pair(
+    w: [*]const u8,
+    xq8a: [*]const u8,
+    xq8b: [*]const u8,
+    ya: [*]f32,
+    yb: [*]f32,
+    n_out: usize,
+    k: usize,
+) callconv(.c) void {
+    gemv.gemvQ4_0Pair(w, xq8a, xq8b, ya, yb, n_out, k);
+}
+
+export fn llz_gemv_q8_0_pair(
+    w: [*]const u8,
+    xq8a: [*]const u8,
+    xq8b: [*]const u8,
+    ya: [*]f32,
+    yb: [*]f32,
+    n_out: usize,
+    k: usize,
+) callconv(.c) void {
+    gemv.gemvQ8_0Pair(w, xq8a, xq8b, ya, yb, n_out, k);
+}
+
 export fn llz_gemv_q2_0(w: [*]const u8, xq8: [*]const u8, y: [*]f32, n_out: usize, k: usize) callconv(.c) void {
     gemv.gemvQ2_0(w, xq8, y, n_out, k);
 }

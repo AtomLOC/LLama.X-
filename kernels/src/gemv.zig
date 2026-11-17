@@ -788,8 +788,14 @@ pub fn gemvQ4_0Pair(
 ) void {
     const nb = k / quant.BLOCK;
     const rbytes = nb * quant.Q4_0_BYTES;
-    var bias0: [512]f32 = undefined;
-    var bias1: [512]f32 = undefined;
+    // 128 blocks = 4096 columns, which covers every model in the test set and
+    // costs 512 B per buffer. It is deliberately smaller than `gemvQ4_0`'s 512
+    // entries: two 2 KB buffers push this function's frame past a page, and a
+    // >4 KB frame makes the compiler emit a `___chkstk_ms` stack probe, which
+    // the MSVC CRT does not export - the Rust link then fails with an
+    // unresolved external that looks like a missing kernel export.
+    var bias0: [128]f32 = undefined;
+    var bias1: [128]f32 = undefined;
     const buffered = nb <= bias0.len;
     if (buffered) {
         q4Bias(xq0, nb, &bias0);
