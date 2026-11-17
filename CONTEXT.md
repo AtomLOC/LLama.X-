@@ -1,6 +1,6 @@
 # CONTEXT
 
-_Updated: 2026-11-17 07:35 · commits 8aa799a…6f5e16f · turn 8 (argon)_
+_Updated: 2026-11-17 08:10 · commits 8aa799a…cf3c36a · turn 8 (argon)_
 
 ## State — what is true right now
 
@@ -90,6 +90,7 @@ Windows, models from `models/`, 3 runs each, median then best, warmup excluded.
 | decode, 1-token prompt, t4 (after QK fix) | 059fe39 | **204.1** (before 199.4) | tok/s | `bench ... -n 64 --threads 4` |
 | decode, 512-token prompt, `--kv-iquf` | 059fe39 | 23–49 (vs 85–95 f32 KV) | tok/s | same + `--kv-iquf` |
 | CPU-seconds, 64 tokens t4, `LLZ_SPIN=100` vs `20000` | 3fe1bc6 | 1.102 vs 1.760 (**+59.6%**, `real`) | cpu-s | `bench_matrix.py --env LLZ_SPIN=100,20000 --metric cpu` |
+| prefill, 512-token prompt, t4, **chunk-2** | cf3c36a | **208.3** (single-token 115.5, **+80%**, 4/4 pairs) | tok/s | `bench ... --prompt-tokens 512`, alternating `LLZ_NO_PAIR=1` |
 | Q4_0 GEMV 16384x4096, 6 threads | 8ea3654 | 0.975 (0.887–1.637) | ms | same |
 | Q4_0 GEMV scalar reference, same matrix | 8ea3654 | 46.88 | ms | same |
 | `build.sh` full gate (warm) | 8ea3654 | 33 | s | `./build.sh` |
@@ -181,17 +182,31 @@ Noise notes that future measurement must respect:
 
 ## Next best action
 
-1. **Chunk-2 prefill in `model.rs`** — the paired kernels and the fused multi-matrix round are both
-   in place (`137f7b5`, `4ff30b9`), so the graph change is the remaining work: per layer, norms and
-   qkv/attn_out/FFN through the multi-matrix round for both positions, attention per position with a
-   causal bound, KV write per position. Acceptance is **token-for-token identical logits** against the
-   single-token path (the `logits` subcommand plus a checksum comparison works), then prefill tok/s.
-2. Settle the paired-GEMV speed question on a **quiet** box before making it the default
-   (`bench-kernels --threads 1`, pair rows vs `zig kernels, 1 thread`).
-3. Cheap wins: softmax-exp vectorisation.
-4. Re-run the clean baseline (`--threads 1,2,4,6 --rounds 5`, ctx=1 and 512) when the box is idle.
+1. **Extend the chunk width** — two tokens is what the pair kernel supports. The prefill number says
+   the shape works (+80%); the next question is whether four activations per weight block (four
+   accumulators per row, two rows in flight) keeps the arithmetic legal and the registers sane. Same
+   acceptance: identical logits under `LLZ_NO_PAIR=1`, then prefill tok/s alternating.
+2. Re-measure the ledger's headline rows on a quiet box (`bench_matrix.py --threads 1,2,4,6 --rounds 5`,
+   ctx=1 and 512): the chunk-2 change makes every prefill number in the README conservative.
+3. Cheap wins: softmax-exp vectorisation; a re-profile now that prefill changed shape.
+4. `--kv-iquf` still falls back to the single-token prefill path and is 2-3x slower at decode; it exists
+   for footprint. Decide whether to keep it experimental.
 
 ## Log — append only, newest first
+
+### 2026-11-17 08:10 — chunked prefill shipped: +80% prefill, identical logits
+- Changed: `crates/llz/src/model.rs` (`forward_pair`, `embed_to`, `pair_prefill` with `LLZ_NO_PAIR`
+  escape hatch, paired prompt loop in `generate`).
+- Ran: identical logits (checksum `2.20155215`, same top-5) and identical greedy text with pairing on
+  and off; prefill at 512 tokens alternating 4 rounds: **208.3 vs 115.5 tok/s (+80%, 4/4)**. Gate:
+  `build.sh` exit 0, ABI CHECK OK, 21 tests, clippy 0.
+- Committed: `cf3c36a`.
+- Learned: (1) The batched-prefill win is real but bounded — +80%, not the several-fold a full GEMM
+  would give, because two activations per block still pay per-block fixed cost and the pair keeps two
+  weight streams in flight instead of four. (2) Causal masking was never needed: writing A's K/V rows
+  before B's attention is the mask. (3) The env escape hatch (`LLZ_NO_PAIR`) is what made a
+  bit-identical claim checkable with one binary instead of two builds.
+- Next: chunk width 4, then a quiet-box re-measure.
 
 ### 2026-11-17 07:35 — two-token fused round (prefill primitive)
 - Changed: `crates/llz/src/backend/cpu.rs` (`gemv_multi_pair_prepared`), `crates/llz/src/tests.rs`
