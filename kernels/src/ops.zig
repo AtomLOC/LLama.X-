@@ -198,10 +198,21 @@ pub fn attnHead(
     const off = h * head_dim;
     for (0..n_ctx) |t| {
         const krow = kcache + t * kv_stride + off;
-        var acc: f32 = 0.0;
+        // Eight independent accumulator lanes, not one scalar accumulator: a
+        // single `acc += q*k` chain serialises on FP-add latency (~4 cycles per
+        // element), so a 64-wide head took ~256 cycles per cached row and this
+        // loop owned 45% of a 512-token context step. Lanes make the adds
+        // independent; the reduction happens once at the end.
+        var acc: @Vector(8, f32) = @splat(0.0);
         var i: usize = 0;
-        while (i < head_dim) : (i += 1) acc += q[i] * krow[i];
-        scores[t] = acc * scale;
+        while (i + 8 <= head_dim) : (i += 8) {
+            const kv: @Vector(8, f32) = krow[i..][0..8].*;
+            const qv: @Vector(8, f32) = q[i..][0..8].*;
+            acc = @mulAdd(@Vector(8, f32), qv, kv, acc);
+        }
+        var sum: f32 = @reduce(.Add, acc);
+        while (i < head_dim) : (i += 1) sum += q[i] * krow[i];
+        scores[t] = sum * scale;
     }
     softmaxInplace(scores, n_ctx);
     for (0..head_dim) |i| out[i] = 0.0;
