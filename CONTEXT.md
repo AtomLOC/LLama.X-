@@ -1,6 +1,6 @@
 # CONTEXT
 
-_Updated: 2026-11-17 08:10 · commits 8aa799a…cf3c36a · turn 8 (argon)_
+_Updated: 2026-11-17 08:45 · commits 8aa799a…38c9fe4 · turn 8 (argon)_
 
 ## State — what is true right now
 
@@ -91,6 +91,8 @@ Windows, models from `models/`, 3 runs each, median then best, warmup excluded.
 | decode, 512-token prompt, `--kv-iquf` | 059fe39 | 23–49 (vs 85–95 f32 KV) | tok/s | same + `--kv-iquf` |
 | CPU-seconds, 64 tokens t4, `LLZ_SPIN=100` vs `20000` | 3fe1bc6 | 1.102 vs 1.760 (**+59.6%**, `real`) | cpu-s | `bench_matrix.py --env LLZ_SPIN=100,20000 --metric cpu` |
 | prefill, 512-token prompt, t4, **chunk-2** | cf3c36a | **208.3** (single-token 115.5, **+80%**, 4/4 pairs) | tok/s | `bench ... --prompt-tokens 512`, alternating `LLZ_NO_PAIR=1` |
+| decode, 512-token prompt, t4, vector exp | 38c9fe4 | 103.6 → 126.2 (3/3 pairs, below noise bar) | tok/s | `bench_matrix.py --exe-b --args "--prompt-tokens 512"` |
+| attention phase, 512 ctx, vector exp | 38c9fe4 | 129.1 → 112.1 attn/logits (−13%, 2/3) | ratio | `LLZ_PROFILE=1`, ratio against the untouched `logits` phase |
 | Q4_0 GEMV 16384x4096, 6 threads | 8ea3654 | 0.975 (0.887–1.637) | ms | same |
 | Q4_0 GEMV scalar reference, same matrix | 8ea3654 | 46.88 | ms | same |
 | `build.sh` full gate (warm) | 8ea3654 | 33 | s | `./build.sh` |
@@ -182,17 +184,30 @@ Noise notes that future measurement must respect:
 
 ## Next best action
 
-1. **Extend the chunk width** — two tokens is what the pair kernel supports. The prefill number says
-   the shape works (+80%); the next question is whether four activations per weight block (four
-   accumulators per row, two rows in flight) keeps the arithmetic legal and the registers sane. Same
-   acceptance: identical logits under `LLZ_NO_PAIR=1`, then prefill tok/s alternating.
-2. Re-measure the ledger's headline rows on a quiet box (`bench_matrix.py --threads 1,2,4,6 --rounds 5`,
-   ctx=1 and 512): the chunk-2 change makes every prefill number in the README conservative.
-3. Cheap wins: softmax-exp vectorisation; a re-profile now that prefill changed shape.
-4. `--kv-iquf` still falls back to the single-token prefill path and is 2-3x slower at decode; it exists
-   for footprint. Decide whether to keep it experimental.
+1. **Extend the chunk width to 4** — the +80% from width 2 says the shape works; four activations per
+   weight block (four accumulators per row, two rows in flight) is the next question. Same acceptance:
+   identical logits under `LLZ_NO_PAIR=1`, then prefill tok/s alternating. Watch for register spills;
+   if it does not win, the honest answer is that width 2 is the sweet spot.
+2. **Quiet-box campaign**: everything measured since `8aa799a` was taken with agents compiling. Re-run
+   `--threads 1,2,4,6 --rounds 5` at ctx=1 and 512, plus the pair-kernel microbench, and only then
+   update the README table wholesale.
+3. Then: KV-cache layout (the V loop re-reads rows per head), or `--kv-iquf`'s fate.
+4. `--kv-iquf` still forces the single-token prefill path and is 2-3x slower at decode; it exists for
+   footprint.
 
 ## Log — append only, newest first
+
+### 2026-11-17 08:45 — vector exp in softmax
+- Changed: `kernels/src/ops.zig` (`expV`, used by `softmaxInplace`, plus 2 kernel tests).
+- Ran: `zig build test` green; ABI `softmax sums to one` PASS 1.000000; logits identical to the libm
+  build at printed precision (top-5 6 dp, checksum `2.20155215`); attention phase 129.1 → 112.1 attn/logits
+  ratio (−13%, 2/3 pairs); decode at 512 ctx 103.6 → 126.2 tok/s, 3/3 pairs in favour but under the
+  tool's noise bar. Gate: `build.sh` exit 0, ABI CHECK OK, 21 tests, clippy 0.
+- Committed: `38c9fe4`.
+- Learned: `@exp` on a vector is *not* vectorised on x86 here — it is one `expf` per lane, which is why
+  a softmax over 512 scores cost what it did. The polynomial-plus-exponent-field version is ~1e-6
+  relative, which the model cannot see in its logits at printed precision but the phase timer can.
+- Next: chunk width 4, then a quiet-box campaign.
 
 ### 2026-11-17 08:10 — chunked prefill shipped: +80% prefill, identical logits
 - Changed: `crates/llz/src/model.rs` (`forward_pair`, `embed_to`, `pair_prefill` with `LLZ_NO_PAIR`
