@@ -594,3 +594,53 @@ fn quf_tensors_fall_back_instead_of_panicking() {
     }
     assert_eq!(one4, fused4, "fused path changed a Q4_0 result");
 }
+
+#[test]
+fn fused_pair_round_is_bit_identical_per_token() {
+    // The prefill primitive: several matrices, two activations, one pool round.
+    // Each output must equal what the one-token fused round would have produced,
+    // exactly - the batching changes load traffic, not arithmetic.
+    use crate::backend::cpu::{quantize_q4_0, quantize_q8_0, Cpu};
+    use crate::tensor::{Tensor, Weight};
+
+    let cols = 96usize;
+    let rows = [7usize, 3, 5];
+    let mut seed = 0xfeed_abcd_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / 200.0 - 1.0
+    };
+    let a: Vec<f32> = (0..cols).map(|_| next()).collect();
+    let b: Vec<f32> = (0..cols).map(|_| next()).collect();
+    let mut mk = |r: usize, q8: bool| -> Tensor {
+        let w: Vec<f32> = (0..r * cols).map(|_| next()).collect();
+        let w = if q8 { Weight::Q8_0(quantize_q8_0(&w)) } else { Weight::Q4_0(quantize_q4_0(&w)) };
+        Tensor { name: format!("m{r}"), rows: r, cols, w }
+    };
+    let ts = [mk(rows[0], false), mk(rows[1], true), mk(rows[2], false)];
+
+    for threads in [1usize, 4] {
+        let cpu = Cpu::new(threads);
+        let (mut qa, mut qb) = (vec![0u8; cols / 32 * 34], vec![0u8; cols / 32 * 34]);
+        cpu.quantize_act(&a, &mut qa);
+        cpu.quantize_act(&b, &mut qb);
+
+        let mut sa: Vec<Vec<f32>> = rows.iter().map(|r| vec![0.0f32; *r]).collect();
+        let mut sb: Vec<Vec<f32>> = rows.iter().map(|r| vec![0.0f32; *r]).collect();
+        let mut outs_a: Vec<&mut [f32]> = sa.iter_mut().map(|v| v.as_mut_slice()).collect();
+        let mut outs_b: Vec<&mut [f32]> = sb.iter_mut().map(|v| v.as_mut_slice()).collect();
+        let refs: Vec<&Tensor> = ts.iter().collect();
+        cpu.gemv_multi_pair_prepared(&refs, &qa, &qb, &mut outs_a, &mut outs_b);
+
+        for (i, t) in ts.iter().enumerate() {
+            let mut one_a = vec![0.0f32; rows[i]];
+            let mut one_b = vec![0.0f32; rows[i]];
+            cpu.gemv_prepared(t, &qa, &mut one_a);
+            cpu.gemv_prepared(t, &qb, &mut one_b);
+            assert_eq!(one_a, sa[i], "matrix {i} token a at {threads} thread(s)");
+            assert_eq!(one_b, sb[i], "matrix {i} token b at {threads} thread(s)");
+        }
+    }
+}
