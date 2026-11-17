@@ -246,18 +246,17 @@ activation-quantization pass instead of re-quantizing per matrix.
 ## Layout
 
 ```
-Llama.Zig/
-  build.sh                 one-command build + all checks
-  kernels/                 Zig: SIMD kernels, C ABI exports, unit tests
-  crates/llz/              Rust: GGUF, tokenizer, graph, backends, CLI
-  goose/plan.goose         Goose: execution-plan compiler/runtime
-  c/llz_kernels.h          the ABI contract (C)
-  c/abi_check.c            ABI conformance check (C)
-  tools/make_tiny_gguf.py  deterministic test model generator
-  tools/ref_forward.py     independent Python reference forward pass
-  tools/cpp_budget.py      enforces the 12% C/C++ cap
-  docs/                    architecture, backends, QUF, Goose notes
-  models/*.quf             base+residual containers written by `llz quf build`
+build.sh                 one-command build + all checks
+kernels/                 Zig: SIMD kernels, C ABI exports, unit tests
+crates/llz/              Rust: GGUF, tokenizer, graph, backends, CLI
+goose/plan.goose         Goose: execution-plan compiler/runtime
+c/llz_kernels.h          the ABI contract (C)
+c/abi_check.c            ABI conformance check (C)
+tools/make_tiny_gguf.py  deterministic test model generator
+tools/ref_forward.py     independent Python reference forward pass
+tools/cpp_budget.py      enforces the 12% C/C++ cap
+docs/                    architecture, backends, QUF, Goose notes
+models/*.quf             base+residual containers written by `llz quf build`
 ```
 
 ## Verification
