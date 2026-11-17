@@ -1,6 +1,6 @@
 # CONTEXT
 
-_Updated: 2026-11-17 09:20 · commits 8aa799a…09f2af1 · turn 8 (argon)_
+_Updated: 2026-11-17 10:00 · commits 8aa799a…a1fa5dd · turn 8 (argon)_
 
 ## State — what is true right now
 
@@ -187,16 +187,33 @@ Noise notes that future measurement must respect:
    Re-run `--threads 1,2,4,6 --rounds 5` at ctx=1 and 512 with `--exe-b` against the pre-batching build,
    then update the README table wholesale. The chunk-2 prefill row is the one number worth confirming
    first (+80% was paired 4/4, which is strong, but it was a loaded box).
-2. **Explain the iGPU interaction.** A CPU-only call added to `bench-kernels` made the next OpenCL
-   `clEnqueueReadBuffer` return -5 (CL_OUT_OF_RESOURCES), reproducibly; removing the call fixed it. The
-   quad kernel itself passes its bit-exactness test, so something about that ordering is wrong, and a
-   path that fails when preceded by unrelated CPU work is a real bug even if the trigger is gone.
+2. **The iGPU `-5` is still unexplained**, and should not be closed. A CPU-only call added to `bench-kernels`
+   made the next OpenCL `clEnqueueReadBuffer` return CL_OUT_OF_RESOURCES, reproducibly, three runs in a
+   row; rebuilt behind an env switch (`quad`/`pair`/`alloc`/off) all four modes pass, so the reconstruction
+   did not reproduce it. Either the original binary differed in some way that was not captured, or the
+   trigger is not the probe. What the investigation *did* find is fixed: the weight cache was keyed by
+   host address only (`a1fa5dd`). If it recurs, start from `opencl.rs:516` and check `weight_buffer`'s
+   cache size and the device's free memory at the moment of the read.
 3. The V accumulation loop in `attnHead` re-reads KV rows per head; a head-major KV layout would make it
    one pass. Long-context decode is the regime where that matters.
 4. `--kv-iquf` still forces the single-token prefill path and is 2-3x slower at decode; it exists for
    footprint.
 
 ## Log — append only, newest first
+
+### 2026-11-17 10:00 — iGPU weight cache keyed by content; the -5 did not reproduce
+- Changed: `crates/llz/src/backend/opencl.rs` (`fingerprint`, `weight_buffer` key), `crates/llz/src/tests.rs`
+  (1 test). A temporary `LLZ_QUAD_PROBE` diagnostic was added, used, and removed.
+- Ran: reconstructed the failing condition behind an env switch — `off`/`alloc`/`pair`/`quad` all run the
+  four iGPU rows successfully, so the earlier `clEnqueueReadBuffer = -5` is **not reproducible** and stays
+  open. Gate: `build.sh` exit 0, ABI CHECK OK, 22 tests, clippy 0, iGPU 4/4.
+- Committed: `a1fa5dd`.
+- Learned: the cache key `(host address, length)` was a silent-corruption path — address reuse after a free
+  would serve stale weights with no error. A sampled content fingerprint (8 KiB of 36 MiB) makes the
+  realistic collision a miss; a full compare would cost a pass over the weights per call. Also: when a
+  failure will not reproduce, say so and fix what the search *did* find rather than pinning the original
+  symptom on the nearest plausible cause.
+- Next: quiet-box campaign (prefill +80% confirmation), then the KV layout for the V loop.
 
 ### 2026-11-17 09:20 — chunk width generalised; width 4 measured and rejected
 - Changed: `kernels/src/gemv.zig` (`gemvQ4_0Chunk(comptime C)`, `gemvQ4_0Quad`, quad test),
