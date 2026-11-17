@@ -265,28 +265,44 @@ fn open_reports_bad_files_instead_of_panicking() {
     }
 }
 
-/// Rows are packed by index: the base is reserved for the context while the
-/// residual stream grows only as tokens are written, and a clone copies both.
+/// The base is reserved for the whole context, the residual lives in an arena
+/// holding only kept rows, and each row owns a slot that points into it.
 #[test]
-fn kv_iquf_reserves_base_and_grows_residuals() {
+fn kv_iquf_reserves_base_and_sparsifies_residuals() {
+    use crate::model::NO_RES;
     let row = 192; // 6 blocks: one cached K row in smolLM
+    let slots = 4 * 4; // one u32 slot per context row
     let mut c = crate::model::KvIquf::new(4, row, None);
-    assert_eq!(c.bytes(), 4 * 108, "the base is reserved for the context");
+    assert_eq!(c.bytes(), 4 * 108 + slots, "base and slots are reserved");
+    assert_eq!(c.res_bytes(), 0);
     c.write(0, &[0.5; 192]);
-    assert_eq!(c.bytes(), 4 * 108 + 60, "the residual follows written rows");
+    assert_eq!(c.bytes(), 4 * 108 + slots + 60, "the arena follows written rows");
     c.write(1, &[0.25; 192]);
-    assert_eq!(c.bytes(), 4 * 108 + 120);
+    assert_eq!(c.bytes(), 4 * 108 + slots + 120);
+    assert_eq!(c.res_at(), &[0, 1, NO_RES, NO_RES], "slots name arena rows");
     let d = c.clone();
     assert_eq!(d.bytes(), c.bytes(), "a clone owns the same rows");
 
-    // A threshold only rejects a row when the base alone is good enough.
+    // A threshold only rejects a row when the base alone is good enough, and a
+    // rejected row takes no arena bytes at all.
     let mut loose = crate::model::KvIquf::new(1, row, Some(1.0));
     loose.write(0, &[0.5; 192]); // exactly representable in q4_0
     assert_eq!(loose.rows_kept(), 0, "a loose threshold must drop the residual");
+    assert_eq!(loose.res_bytes(), 0, "a dropped residual frees its bytes");
+    assert_eq!(loose.res_at(), &[NO_RES]);
+
     let mut tight = crate::model::KvIquf::new(1, row, Some(0.0));
     let ramp: Vec<f32> = (0..row).map(|i| i as f32 * 0.1).collect();
     tight.write(0, &ramp); // q4_0 cannot follow a ramp
     assert_eq!(tight.rows_kept(), 1, "any nonzero base error keeps the residual");
+    assert_eq!(tight.res_bytes(), 60);
+
+    // Mixed rows: the arena holds the kept row only and its slot says which.
+    let mut mixed = crate::model::KvIquf::new(2, row, Some(0.02));
+    mixed.write(0, &[0.5; 192]); // clean: dropped
+    mixed.write(1, &ramp); // ramp: kept
+    assert_eq!(mixed.res_bytes(), 60, "only the kept row is in the arena");
+    assert_eq!(mixed.res_at(), &[NO_RES, 0], "the dropped row has no slot");
 }
 
 /// A file that parses but lacks a tensor decode needs must fail with the name

@@ -55,11 +55,25 @@ def source_paths(root):
             capture_output=True,
             check=True,
         ).stdout
+        toplevel = subprocess.run(
+            ["git", "-C", root, "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            check=True,
+        ).stdout.decode("utf-8", "replace").strip()
     except (OSError, subprocess.CalledProcessError):
         listing = None
     if listing is not None:
-        paths = [os.path.join(root, p) for p in listing.decode("utf-8", "replace").split("\0") if p]
-        paths = [p for p in paths if os.path.isfile(p)]
+        # git answers relative to the directory it was run in, or to the work
+        # tree root depending on the version and cwd; accept either.
+        paths = []
+        for name in listing.decode("utf-8", "replace").split("\0"):
+            if not name:
+                continue
+            for base in (root, toplevel):
+                candidate = os.path.join(base, name)
+                if os.path.isfile(candidate):
+                    paths.append(candidate)
+                    break
         if paths:
             return paths
 

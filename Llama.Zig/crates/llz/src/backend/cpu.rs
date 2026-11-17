@@ -74,6 +74,8 @@ mod ffi {
             vbase: *const u8,
             kres: *const u8,
             vres: *const u8,
+            kres_at: *const u32,
+            vres_at: *const u32,
             nblk: usize,
             out: *mut f32,
             scores: *mut f32,
@@ -763,7 +765,8 @@ impl Cpu {
     }
 
     /// Attention over the quantized KV cache: every row is `nblk` Q4_0 blocks
-    /// followed by its Q2_0 residual stream.
+    /// followed by a Q2_0 residual at the arena slot `res_at[row]` holds, or by
+    /// nothing when that slot is `u32::MAX`.
     #[allow(clippy::too_many_arguments)]
     pub fn attn_head_iquf(
         &self,
@@ -772,6 +775,8 @@ impl Cpu {
         vbase: &[u8],
         kres: &[u8],
         vres: &[u8],
+        kres_at: &[u32],
+        vres_at: &[u32],
         nblk: usize,
         out: &mut [f32],
         scores: &mut [f32],
@@ -787,6 +792,8 @@ impl Cpu {
                 vbase.as_ptr(),
                 kres.as_ptr(),
                 vres.as_ptr(),
+                kres_at.as_ptr(),
+                vres_at.as_ptr(),
                 nblk,
                 out.as_mut_ptr(),
                 scores.as_mut_ptr(),

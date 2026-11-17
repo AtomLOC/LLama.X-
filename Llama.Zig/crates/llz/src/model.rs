@@ -284,40 +284,49 @@ impl Stats {
     }
 }
 
-/// Cache size for the CLI to print: packed bytes against the f32 cache they
-/// replace, plus what the residual policy did.
+/// Cache size for the CLI to print: bytes actually held against the f32 cache
+/// they replace, plus what the residual policy did.
 pub struct KvReport {
     /// Rows the context reserves, and rows actually written.
     pub alloc_rows: usize,
     pub used_rows: usize,
+    /// Real bytes held now: base rows, residual arena, row slots.
     pub bytes: usize,
     pub f32_bytes: usize,
-    /// Bytes at full fill, i.e. every reserved row packed at the row layout's
-    /// size. The live `bytes` is smaller only because rows are still empty.
+    /// Bytes at full fill with every row carrying both streams, plus the row
+    /// slots: the layout before the policy drops anything. The live `bytes` is
+    /// smaller because rows are still empty and rejected rows hold no residual.
     pub full_bytes: usize,
-    /// Full-fill bytes if the rows the policy rejected actually dropped their
-    /// residual storage, which the current layout does not do yet.
-    pub sparse_bytes: usize,
     pub written: usize,
     pub kept: usize,
     pub kept_k: usize,
     pub kept_v: usize,
-    /// Bytes currently held by residual streams; the rows the policy rejected
-    /// are the part a sparse layout could drop.
+    /// Bytes currently held by the residual arena: kept rows only.
     pub res_bytes: usize,
+    /// Bytes of the row -> arena slot tables, one u32 per reserved row.
+    pub idx_bytes: usize,
+    /// Bytes the rejected rows would have taken had every row kept a residual.
+    pub dropped_bytes: usize,
     /// Base-only relative error per row, in 1% bins up to 40%.
     pub hist: [u32; 40],
 }
 
+/// Arena slot value for a row whose residual the policy rejected.
+pub(crate) const NO_RES: u32 = u32::MAX;
+
 /// Quantized KV cache: one Q4_0 row per token with a matching Q2_0 residual
-/// stream, the same q6 pair the weight path uses. Both streams are packed and
-/// indexed by row number, so there is no per-row allocation, pointer table or
-/// lookaside to get wrong; the residual stream grows with the tokens written
-/// rather than reserving the whole context up front.
+/// stream, the same q6 pair the weight path uses. The base stream is reserved
+/// for the whole context; the residual lives in a sparse arena that holds only
+/// the rows the policy kept, and a u32 per row says which arena slot that row
+/// owns. A rejected row costs its base bytes and its slot, and its residual
+/// bytes are never allocated.
 #[derive(Clone)]
 pub struct KvIquf {
     base: Vec<u8>,
+    /// Kept residual rows, packed back to back in write order.
     res: Vec<u8>,
+    /// Arena slot per context row, or `NO_RES`.
+    res_at: Vec<u32>,
     /// Q4_0 bytes per row, all heads.
     base_stride: usize,
     /// Q2_0 bytes per row, all heads.
@@ -329,6 +338,8 @@ pub struct KvIquf {
     hist: [u32; 40],
     written: usize,
     kept: usize,
+    /// The residual the row encodes to, held until the policy decides.
+    scratch_res: Vec<u8>,
     /// Dequantize target for the base-only check; sized once per cache.
     scratch: Vec<f32>,
 }
@@ -336,45 +347,55 @@ pub struct KvIquf {
 impl KvIquf {
     pub(crate) fn new(n_ctx: usize, row_f32: usize, keep_rel_err: Option<f32>) -> KvIquf {
         let base_stride = DType::Q4_0.row_bytes(row_f32);
+        let res_stride = DType::Q2_0.row_bytes(row_f32);
         KvIquf {
             base: vec![0u8; n_ctx * base_stride],
             res: Vec::new(),
+            res_at: vec![NO_RES; n_ctx],
             base_stride,
-            res_stride: DType::Q2_0.row_bytes(row_f32),
+            res_stride,
             keep_rel_err,
             hist: [0; 40],
             written: 0,
             kept: 0,
+            scratch_res: vec![0u8; res_stride],
             scratch: vec![0.0; row_f32],
         }
     }
 
-    /// Pack one token's row straight into the cache: no scratch buffer, no copy.
+    /// Pack one token's row: the base into its reserved row, the residual into
+    /// the arena only when the policy keeps it.
     pub(crate) fn write(&mut self, pos: usize, src: &[f32]) {
         let bo = pos * self.base_stride;
-        let ro = pos * self.res_stride;
-        if self.res.len() < ro + self.res_stride {
-            self.res.resize(ro + self.res_stride, 0);
-        }
-        quf_encode_into(
-            src,
-            &mut self.base[bo..bo + self.base_stride],
-            &mut self.res[ro..ro + self.res_stride],
-            Quf::Q6,
-        );
+        let bs = self.base_stride;
+        quf_encode_into(src, &mut self.base[bo..bo + bs], &mut self.scratch_res, Quf::Q6);
 
         self.written += 1;
-        let Some(thr) = self.keep_rel_err else {
-            self.kept += 1;
-            return;
+        let keep = match self.keep_rel_err {
+            None => true,
+            Some(thr) => {
+                let err = self.base_only_rel_err(bo, src);
+                self.hist[((err * 100.0) as usize).min(39)] += 1;
+                err > thr
+            }
         };
-        let err = self.base_only_rel_err(bo, src);
-        self.hist[((err * 100.0) as usize).min(39)] += 1;
-        if err > thr {
-            self.kept += 1;
+        if !keep {
+            // The base alone is close enough: the row gets no arena slot.
+            self.res_at[pos] = NO_RES;
+            return;
+        }
+        self.kept += 1;
+        let held = self.res_at[pos];
+        if held != NO_RES {
+            // Rewriting a row reuses its slot instead of leaking arena bytes.
+            let ro = held as usize * self.res_stride;
+            self.res[ro..ro + self.res_stride].copy_from_slice(&self.scratch_res);
         } else {
-            // The base alone is close enough: a zero residual reconstructs it.
-            self.res[ro..ro + self.res_stride].fill(0);
+            self.res_at[pos] = (self.res.len() / self.res_stride) as u32;
+            // Exact growth: the arena holds the kept rows and nothing else, so
+            // the reported bytes are the bytes the allocator was asked for.
+            self.res.reserve_exact(self.res_stride);
+            self.res.extend_from_slice(&self.scratch_res);
         }
     }
 
@@ -391,14 +412,24 @@ impl KvIquf {
         (sq / energy.max(1e-12)).sqrt() as f32
     }
 
-    /// Bytes this cache holds: the base rows plus the residuals written so far.
+    /// Bytes this cache holds: base rows, residual arena, row slots.
     pub(crate) fn bytes(&self) -> usize {
-        self.base.len() + self.res.len()
+        self.base.capacity() + self.res.capacity() + self.res_at.capacity() * 4
     }
 
-    /// Bytes held by residuals, one row per token written.
+    /// Bytes held by the residual arena, i.e. kept rows only.
     pub(crate) fn res_bytes(&self) -> usize {
-        self.res.len()
+        self.res.capacity()
+    }
+
+    /// Bytes of the row -> arena slot table.
+    pub(crate) fn idx_bytes(&self) -> usize {
+        self.res_at.capacity() * 4
+    }
+
+    /// Arena slot per row, `NO_RES` for a row without a residual.
+    pub(crate) fn res_at(&self) -> &[u32] {
+        &self.res_at
     }
 
     /// Bytes of one cached row: base stream and residual stream.
@@ -522,6 +553,7 @@ impl Runner {
         }
         let mut bytes = 0;
         let mut res_bytes = 0;
+        let mut idx_bytes = 0;
         let mut written = 0;
         let mut kept = 0;
         let mut kept_k = 0;
@@ -530,6 +562,7 @@ impl Runner {
         for c in self.kvq_k.iter().chain(self.kvq_v.iter()) {
             bytes += c.bytes();
             res_bytes += c.res_bytes();
+            idx_bytes += c.idx_bytes();
             written += c.rows_written();
             kept += c.rows_kept();
             for (bin, n) in c.err_hist().iter().enumerate() {
@@ -545,23 +578,20 @@ impl Runner {
         let f32_bytes = 2 * self.model.cfg.n_layer * self.n_ctx * self.kv_stride * 4;
         let (bstride, rstride) = self.kvq_k.first().map(KvIquf::strides).unwrap_or((0, 0));
         let rows = 2 * self.model.cfg.n_layer * self.n_ctx;
-        let full_bytes = rows * (bstride + rstride);
-        // What full fill would cost if rejected residuals dropped their bytes:
-        // the base for every row plus residuals for the pooled kept fraction.
-        let res_full = res_bytes * self.n_ctx / self.pos.max(1);
-        let sparse_bytes = rows * bstride + res_full * kept / written.max(1);
+        let full_bytes = rows * (bstride + rstride) + idx_bytes;
         Some(KvReport {
             alloc_rows: self.n_ctx,
             used_rows: self.pos.min(self.n_ctx),
             bytes,
             f32_bytes,
             full_bytes,
-            sparse_bytes,
             written,
             kept,
             kept_k,
             kept_v,
             res_bytes,
+            idx_bytes,
+            dropped_bytes: (written - kept) * rstride,
             hist,
         })
     }
@@ -665,6 +695,8 @@ impl Runner {
                             &self.kvq_v[l].base,
                             &self.kvq_k[l].res,
                             &self.kvq_v[l].res,
+                            self.kvq_k[l].res_at(),
+                            self.kvq_v[l].res_at(),
                             self.kv_stride / 32,
                             &mut s.attn[h * hd..(h + 1) * hd],
                             &mut s.scores,

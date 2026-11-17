@@ -161,6 +161,8 @@ export fn llz_attn_head_iquf(
     vbase: [*]const u8,
     kres: [*]const u8,
     vres: [*]const u8,
+    kres_at: [*]const u32,
+    vres_at: [*]const u32,
     nblk: usize,
     out: [*]f32,
     scores: [*]f32,
@@ -169,7 +171,7 @@ export fn llz_attn_head_iquf(
     h: usize,
     scale: f32,
 ) callconv(.c) void {
-    ops.attnHeadIquf(q, kbase, vbase, kres, vres, nblk, out, scores, n_ctx, head_dim, h, scale);
+    ops.attnHeadIquf(q, kbase, vbase, kres, vres, kres_at, vres_at, nblk, out, scores, n_ctx, head_dim, h, scale);
 }
 
 export fn llz_argmax(x: [*]const f32, n: usize) callconv(.c) usize {

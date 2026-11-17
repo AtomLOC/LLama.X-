@@ -107,15 +107,21 @@ pub fn addInplace(dst: [*]f32, src: [*]const f32, n: usize) void {
     while (i < n) : (i += 1) dst[i] += src[i];
 }
 
+/// Arena slot meaning "this row has no residual".
+pub const NO_RES: u32 = std.math.maxInt(u32);
+
 /// Single-query attention against a quantized KV cache. Every cached row is
-/// `nblk` Q4_0 blocks followed by a matching Q2_0 residual stream, so a row is
-/// read by plain arithmetic on its index: no per-row lookup, no null case.
+/// `nblk` Q4_0 blocks in its base stream; the Q2_0 residual sits at the arena
+/// slot `res_at[row]` names, and a row the cache dropped has no slot, so it is
+/// read from its base alone.
 pub fn attnHeadIquf(
     q: [*]const f32,
     kbase: [*]const u8,
     vbase: [*]const u8,
     kres: [*]const u8,
     vres: [*]const u8,
+    kres_at: [*]const u32,
+    vres_at: [*]const u32,
     nblk: usize,
     out: [*]f32,
     scores: [*]f32,
@@ -132,11 +138,16 @@ pub fn attnHeadIquf(
 
     for (0..n_ctx) |t| {
         const brow = kbase + t * bstride + boff;
-        const rrow = kres + t * rstride + roff;
+        const slot = kres_at[t];
+        const rrow: ?[*]const u8 = if (slot == NO_RES) null else kres + slot * rstride + roff;
         var acc: f32 = 0.0;
         for (0..nb) |b| {
             var v: [32]f32 = undefined;
-            addRowBlock(brow + b * quant.Q4_0_BYTES, rrow + b * quant.Q2_0_BYTES, &v);
+            if (rrow) |r| {
+                addRowBlock(brow + b * quant.Q4_0_BYTES, r + b * quant.Q2_0_BYTES, &v);
+            } else {
+                quant.dequantizeKindBlock(.q4_0, brow + b * quant.Q4_0_BYTES, &v);
+            }
             const qb = q + b * 32;
             for (0..32) |i| acc += qb[i] * v[i];
         }
@@ -147,10 +158,15 @@ pub fn attnHeadIquf(
     for (0..n_ctx) |t| {
         const w = scores[t];
         const brow = vbase + t * bstride + boff;
-        const rrow = vres + t * rstride + roff;
+        const slot = vres_at[t];
+        const rrow: ?[*]const u8 = if (slot == NO_RES) null else vres + slot * rstride + roff;
         for (0..nb) |b| {
             var v: [32]f32 = undefined;
-            addRowBlock(brow + b * quant.Q4_0_BYTES, rrow + b * quant.Q2_0_BYTES, &v);
+            if (rrow) |r| {
+                addRowBlock(brow + b * quant.Q4_0_BYTES, r + b * quant.Q2_0_BYTES, &v);
+            } else {
+                quant.dequantizeKindBlock(.q4_0, brow + b * quant.Q4_0_BYTES, &v);
+            }
             const ob = out + b * 32;
             for (0..32) |i| ob[i] += w * v[i];
         }

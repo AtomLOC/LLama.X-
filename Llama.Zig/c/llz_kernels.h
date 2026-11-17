@@ -77,11 +77,17 @@ void llz_attn_head(const float *q, const float *kc, const float *vc, float *out,
                    float *scores, size_t n_ctx, size_t kv_stride, size_t head_dim,
                    size_t head, float scale);
 
-/* Quantized KV cache attention: every cached row is `nblk` Q4_0 blocks with a
- * matching Q2_0 residual stream (one q6 row of the QUF pair). */
+/* Quantized KV cache attention: every cached row is `nblk` Q4_0 blocks in its
+ * base stream, and its Q2_0 residual (one q6 row of the QUF pair) lives at the
+ * arena slot `kres_at[row]` / `vres_at[row]` names. A row whose slot is
+ * LLZ_NO_RESIDUAL stores no residual and is read from its base alone. */
+#define LLZ_NO_RESIDUAL UINT32_MAX
+
 void llz_attn_head_iquf(const float *q,
                         const uint8_t *kbase, const uint8_t *vbase,
-                        const uint8_t *kres, const uint8_t *vres, size_t nblk,
+                        const uint8_t *kres, const uint8_t *vres,
+                        const uint32_t *kres_at, const uint32_t *vres_at,
+                        size_t nblk,
                         float *out, float *scores, size_t n_ctx, size_t head_dim,
                         size_t head, float scale);
 size_t llz_argmax(const float *x, size_t n);

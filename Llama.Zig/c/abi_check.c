@@ -210,8 +210,13 @@ int main(void) {
         }
 
         float of[HD], oq[HD], sf[CTX], sq[CTX];
+        uint32_t kat[CTX], vat[CTX];
+        for (int t = 0; t < CTX; t++) {
+            kat[t] = (uint32_t)t; /* dense arena: every row keeps its residual */
+            vat[t] = (uint32_t)t;
+        }
         llz_attn_head(q, kc, vc, of, sf, CTX, HD, HD, 0, 0.125f);
-        llz_attn_head_iquf(q, kbase, vbase, kres, vres, NB, oq, sq, CTX, HD, 0, 0.125f);
+        llz_attn_head_iquf(q, kbase, vbase, kres, vres, kat, vat, NB, oq, sq, CTX, HD, 0, 0.125f);
 
         double err = 0.0;
         for (int i = 0; i < HD; i++) {
@@ -226,6 +231,28 @@ int main(void) {
             if (d > serr) serr = d;
         }
         check("attn iquf scores match f32", serr < 1e-6, serr);
+
+        /* A row the cache dropped owns no arena slot, so the kernel has to read
+         * it from its base alone. Row 1 loses its residual in both streams and
+         * the f32 cache is rebuilt from that row's q4_0 base. */
+        float kc2[CTX * HD], vc2[CTX * HD], of2[HD], oq2[HD], sf2[CTX], sq2[CTX];
+        memcpy(kc2, kc, sizeof kc2);
+        memcpy(vc2, vc, sizeof vc2);
+        kat[1] = LLZ_NO_RESIDUAL;
+        vat[1] = LLZ_NO_RESIDUAL;
+        llz_dequantize_q4_0(kbase + (size_t)1 * bstride, back, HD);
+        memcpy(kc2 + (size_t)1 * HD, back, sizeof(float) * HD);
+        llz_dequantize_q4_0(vbase + (size_t)1 * bstride, back, HD);
+        memcpy(vc2 + (size_t)1 * HD, back, sizeof(float) * HD);
+        llz_attn_head(q, kc2, vc2, of2, sf2, CTX, HD, HD, 0, 0.125f);
+        llz_attn_head_iquf(q, kbase, vbase, kres, vres, kat, vat, NB, oq2, sq2, CTX, HD, 0,
+                           0.125f);
+        double derr = 0.0;
+        for (int i = 0; i < HD; i++) {
+            double d = fabs((double)of2[i] - (double)oq2[i]);
+            if (d > derr) derr = d;
+        }
+        check("attn iquf dropped row reads base alone", derr < 1e-5, derr);
     }
 
     float am[4] = {-1.0f, 7.0f, 3.0f, 0.0f};

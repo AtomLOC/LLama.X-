@@ -310,26 +310,30 @@ fn cmd_tokenize(args: &[String]) -> i32 {
 
 // ---------------------------------------------------------------- kv cache
 
-/// Describe the quantized cache the same way for `run` and `ppl`. The ratio of
-/// packed bytes to the reserved f32 cache rises as the cache empties, so the
-/// live figure is labelled with the fill that produced it and an empty cache
-/// reports only the row layout's steady state.
+/// Describe the quantized cache the same way for `run` and `ppl`. `bytes` is the
+/// real allocation — base rows, residual arena, one slot per row — so a rejected
+/// row shows up as bytes never taken rather than as a zero-filled slot. The ratio
+/// rises as the cache fills, so the live figure is labelled with its fill and the
+/// full-context figure is projected from the keep rate measured so far.
 fn print_kv_cache(r: &crate::model::KvReport) {
     let mib = |b: usize| b as f64 / (1024.0 * 1024.0);
-    let steady = r.f32_bytes as f64 / r.full_bytes.max(1) as f64;
+    let all_res = r.f32_bytes as f64 / r.full_bytes.max(1) as f64;
+    let base_bytes = r.bytes - r.idx_bytes - r.res_bytes;
     if r.used_rows == 0 {
         eprintln!(
-            "llz: kv iquf | ctx {} | empty (0/{} rows) | base {:.2} MiB vs {:.2} MiB f32 | {:.1}x when full",
+            "llz: kv iquf | ctx {} | empty (0/{} rows) | base {:.2} MiB + slots {:.2} MiB vs {:.2} MiB f32 | {:.1}x with every residual",
             r.alloc_rows,
             r.alloc_rows,
-            mib(r.bytes),
+            mib(base_bytes),
+            mib(r.idx_bytes),
             mib(r.f32_bytes),
-            steady
+            all_res
         );
         return;
     }
+    let full = base_bytes + r.idx_bytes + r.res_bytes * r.alloc_rows / r.used_rows.max(1);
     eprintln!(
-        "llz: kv iquf | ctx {} | fill {:.1}% ({}/{} rows) | cache {:.2} MiB vs {:.2} MiB f32 ({:.1}x at this fill, {:.1}x when full, {:.1}x if residuals were sparse)",
+        "llz: kv iquf | ctx {} | fill {:.1}% ({}/{} rows) | cache {:.2} MiB vs {:.2} MiB f32 ({:.1}x now, {:.1}x at full ctx, {:.1}x with every residual) | base {:.2} + residual {:.2} + slots {:.2} MiB",
         r.alloc_rows,
         100.0 * r.used_rows as f64 / r.alloc_rows.max(1) as f64,
         r.used_rows,
@@ -337,17 +341,20 @@ fn print_kv_cache(r: &crate::model::KvReport) {
         mib(r.bytes),
         mib(r.f32_bytes),
         r.f32_bytes as f64 / r.bytes.max(1) as f64,
-        steady,
-        r.f32_bytes as f64 / r.sparse_bytes.max(1) as f64
+        r.f32_bytes as f64 / full.max(1) as f64,
+        all_res,
+        mib(base_bytes),
+        mib(r.res_bytes),
+        mib(r.idx_bytes)
     );
     if r.kept < r.written {
         let bin = |lo: usize, hi: usize| r.hist[lo..hi].iter().sum::<u32>();
         eprintln!(
-            "llz: kv iquf | kept K {:.0}% / V {:.0}% of {} rows | residual {:.2} MiB ({:.0}% droppable) | base-only err: <5% {} 5-6% {} 6-7% {} 7-8% {} 8-10% {} 10-12% {} 12-15% {} 15-20% {} 20%+ {}",
+            "llz: kv iquf | kept K {:.0}% / V {:.0}% of {} rows | {:.2} MiB never taken ({:.0}% of rows dropped) | base-only err: <5% {} 5-6% {} 6-7% {} 7-8% {} 8-10% {} 10-12% {} 12-15% {} 15-20% {} 20%+ {}",
             100.0 * r.kept_k as f64 / (r.written / 2).max(1) as f64,
             100.0 * r.kept_v as f64 / (r.written / 2).max(1) as f64,
             r.written,
-            mib(r.res_bytes),
+            mib(r.dropped_bytes),
             100.0 * (r.written - r.kept) as f64 / r.written as f64,
             bin(0, 5),
             bin(5, 6),
