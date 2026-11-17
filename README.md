@@ -46,6 +46,45 @@ GFLOPS measured under load). The scripts here take the best of several reps,
 which removes most but not all of that noise; re-run `bench-kernels` with a
 quiet desktop before quoting a figure.
 
+### Long context (measured 2026-11-17, SmolLM-135M Q4_0, 4 threads)
+
+A decode step is not one workload: with a short prompt it is bound by weight
+bandwidth, and with a long one it is bound by attention over the KV cache. Both
+are measured here, because a single number hides the second regime entirely.
+
+| case | tok/s | command |
+|---|---|---|
+| decode, 1-token prompt | 204 | `llz bench models/smollm-135m-q4_0.gguf -n 64 --threads 4` |
+| decode, 512-token prompt | 107 | same, `--prompt-tokens 512` |
+| prefill, 512-token prompt | 133 | same |
+
+These were taken with both builds interleaved round-robin (5 rounds) because a
+sequential A/B on a busy machine invents differences: the pair below is the
+same source before and after the attention fix.
+
+| case | before | after | |
+|---|---|---|---|
+| prefill, 512-token prompt | 115.1 | **133.4** tok/s | +16% |
+| decode, 512-token prompt | 78.8 | **107.2** tok/s | +36% |
+| decode, 1-token prompt | 199.4 | **204.1** tok/s | +2% (no short-context cost) |
+
+The fix: `attnHead` accumulated the query/key dot in one scalar register, so a
+64-wide head was a chain of dependent FP adds. It is eight lanes now, like every
+other kernel in `kernels/src/ops.zig`. Attention fell from 45% of a long-context
+step to 34%, and what remains of that step is the FFN at ~19 GB/s — the memory
+bandwidth floor for this machine.
+
+Two related facts worth knowing before trusting a decode number:
+
+- `--kv-iquf` (packed q4_0+q2_0 KV cache) is a **memory** trade, not a speed one.
+  At a 512-token context it costs 2–3x decode throughput (23–49 tok/s against
+  85–95) because every attention read now dequantizes.
+- Runtime knobs, all read once at startup: `LLZ_PROFILE=1` prints the per-phase
+  decode breakdown, `LLZ_SPIN` sets the pool's spin budget (default 100 — at
+  20_000 an idle 6-thread pool burned 2.26x the CPU for the same tokens),
+  `LLZ_CHUNKS` sets chunks per thread (default 4, measured best), and
+  `LLZ_PAR_THRESHOLD` sets the minimum work before a GEMV goes parallel.
+
 **Numerics**: logits from the Rust/Zig engine match an independent Python
 forward pass written from the math (`tools/ref_forward.py`) exactly to 6
 decimals, including top-5 ordering and the mean-logit checksum.
@@ -267,7 +306,22 @@ bash build.sh          # zig build test, cargo test, C ABI check, goose plan, bu
 
 - `zig build test` — kernel unit tests (Q4_0 round trip, RMSNorm, softmax).
 - `cargo test` — GGUF header/tensor parsing, JSON round trip, f16 conversion,
-  quantized GEMV against a dequantized reference, sampler determinism.
+  quantized GEMV against a dequantized reference, sampler determinism, and the
+  parser-recursion and QUF-rebuild regressions.
 - `build/abi_check.exe` — 11 checks across the whole C ABI (quantization round
   trips, GEMV identity, RMSNorm, softmax, SiLU, RoPE, attention, argmax).
 - `goose check goose/plan.goose` + a real run against a GGUF.
+
+Two tools exist for the work `build.sh` does not do:
+
+```bash
+python tools/fuzz_gguf.py --engine all --cases 400   # hostile input must error, never crash
+python tools/bench_matrix.py --threads 4,6 --rounds 5  # interleaved, spread-aware medians
+```
+
+`fuzz_gguf.py` drives the model loader, the Goose plan compiler and the plan JSON
+reader with crafted, mutated and truncated input and fails on a crash, a panic or
+a signal death. `bench_matrix.py` exists because wall-clock on a shared machine
+invents regressions; it labels every delta `real` or `noise` against the observed
+spread, and `--metric cpu` measures CPU-seconds for a fixed job when wall-clock is
+hopeless.
