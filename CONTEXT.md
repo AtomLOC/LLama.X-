@@ -1,6 +1,6 @@
 # CONTEXT
 
-_Updated: 2026-11-17 04:20 · commits 31cb987, 7af4f00, 5804b5f, 8c35b53 · turn 7 (argon)_
+_Updated: 2026-11-17 05:15 · commits 8aa799a…3fe1bc6 · turn 7 (argon)_
 
 ## State — what is true right now
 
@@ -13,12 +13,15 @@ _Updated: 2026-11-17 04:20 · commits 31cb987, 7af4f00, 5804b5f, 8c35b53 · turn
   budget C/C++ 3.94% (limit 12%). Committed as `31cb987`, plus `7af4f00` for the bench matrix.
 - **Clippy:** `cargo clippy --release --all-targets -- -D warnings` exits **0** (was 57 errors /
   60 for the test target).
-- **Environment caveat (intermittent, not code):** Device Guard on this machine sometimes refuses to
-  execute a **newly written** PE — `cargo test` then dies with `os error 4551` / "blocked by your
-  organization's Device Guard policy", and retrying the same file can take 10+ minutes or never
-  work. Two workarounds that do work: a pre-existing binary (e.g. an older `build/llz.exe`) keeps
-  running, and `cargo test --target-dir <fresh path>` executes fine. Do not read it as a test
-  failure, and do not "fix" code because of it.
+- **Environment caveat (resolved):** Smart App Control on this machine intermittently refused to execute
+  newly written PE files (`os error 4551`, "blocked by your organization's Device Guard policy"), which
+  made `cargo test` and `build.sh` fail spuriously. The user turned Smart App Control **off**; two
+  consecutive full `./build.sh` runs are now green (exit 0). If it ever returns: a pre-existing binary
+  keeps running, and `cargo test --target-dir <fresh>` executes when the default harness path is
+  refused — neither is a code problem.
+- **Decoder is now profiled** (`LLZ_PROFILE=1`): per-phase timings per decode step. The headline result
+  is that "decode" is two regimes — weights-bound at short context (ffn 43–50%, logits 18%, all at
+  ~19 GB/s) and attention-bound at long context.
 - **Tests:** `cargo test --release` → 18 passed, 0 failed (03:26).
 - **Parser recursion is now bounded in all three readers** (`gguf.rs` 8 levels, `json.rs` 64,
   `goose/plan.goose` 8) — see SEC-1 and SEC-5. This is a standing rule: any new recursive reader
@@ -82,6 +85,11 @@ Windows, models from `models/`, 3 runs each, median then best, warmup excluded.
 | **CPU-seconds per 64 tokens, t6, spin 20000 (old)** | 8c35b53 | 3.27 (78.0%) | cpu-s | `--metric cpu --threads 6 --env LLZ_SPIN=100,20000 --rounds 6` |
 | **CPU-seconds per 64 tokens, t6, spin 100 (new default)** | 8c35b53 | **1.445** (20.5%) | cpu-s | same |
 | CPU-seconds per 64 tokens, t4 (both spin values) | 8c35b53 | 1.17 | cpu-s | same |
+| prefill, 512-token prompt, t4 (after QK fix) | 059fe39 | **133.4** (before 115.1) | tok/s | `bench ... --prompt-tokens 512` |
+| decode, 512-token prompt, t4 (after QK fix) | 059fe39 | **107.2** (before 78.8) | tok/s | same |
+| decode, 1-token prompt, t4 (after QK fix) | 059fe39 | **204.1** (before 199.4) | tok/s | `bench ... -n 64 --threads 4` |
+| decode, 512-token prompt, `--kv-iquf` | 059fe39 | 23–49 (vs 85–95 f32 KV) | tok/s | same + `--kv-iquf` |
+| CPU-seconds, 64 tokens t4, `LLZ_SPIN=100` vs `20000` | 3fe1bc6 | 1.102 vs 1.760 (**+59.6%**, `real`) | cpu-s | `bench_matrix.py --env LLZ_SPIN=100,20000 --metric cpu` |
 | Q4_0 GEMV 16384x4096, 6 threads | 8ea3654 | 0.975 (0.887–1.637) | ms | same |
 | Q4_0 GEMV scalar reference, same matrix | 8ea3654 | 46.88 | ms | same |
 | `build.sh` full gate (warm) | 8ea3654 | 33 | s | `./build.sh` |
@@ -98,15 +106,18 @@ Noise notes that future measurement must respect:
   "regression" (median 20.68 ms vs 12.71 target) became 10.58 ms on an idle host — a 2x error from
   one concurrent loop. A third loop (`t3code`) also started this turn. The early numbers above are
   therefore a floor: the same 1-thread GEMV measured 2.70 ms under load and 2.087 ms quiet.
-- **Threading knee:** 1→4 threads is 141 → 242 tok/s (real). The 5–6 thread region is now
-  **partly resolved**: at 6 threads the same 64 tokens cost **3.27 cpu-s with the old 20k spin budget
-  and 1.445 cpu-s with 100** — the excess was idle spin, not kernel work. Wall-clock is unchanged to
-  better (t6 median 178.5 → 217.8, minimum 103.4 → 176.7), so the shorter spin is kept as the default
-  (`LLZ_SPIN` overrides). `LLZ_CHUNKS` was swept too (1/4/8/16): the default 4 already wins at t4
-  within noise — do not retry it.
-- **Why CPU-seconds, not wall:** three agent loops share this box, and wall samples for one config
-  ranged 26–221 tok/s in a single run. `--metric cpu` reads GetProcessTimes (POSIX: getrusage) for the
-  child, so contention shows up as spread in wall but barely moves this. Use it for any A/B here.
+- **Threading knee:** 1→4 threads is 141 → 242 tok/s (real). At 6 threads the same 64 tokens cost
+  **3.27 cpu-s with the old 20k spin budget and 1.445 cpu-s with 100** — the excess was idle spin, not
+  kernel work. Wall-clock unchanged to better, so 100 is the default (`LLZ_SPIN` overrides).
+  `LLZ_CHUNKS` was swept too (1/4/8/16): the default 4 already wins at t4 within noise — do not retry.
+- **Long context is a different workload.** 512-token prompt, 4 threads, paired A/B of the QK-dot fix:
+  prefill 115.1 → **133.4** tok/s, decode 78.8 → **107.2** tok/s, ctx=1 decode 199.4 → 204.1. Attention
+  fell from 45.3% to 33.6% of a long-context step; what is left is the FFN at the ~19 GB/s ceiling.
+- **`--kv-iquf` is a memory trade, not a speed one:** at 512 ctx it costs 2–3x decode (23–49 vs
+  85–95 tok/s) because every attention read dequantizes. It buys KV footprint, nothing else.
+- **Why CPU-seconds, not wall:** wall samples for one config ranged 26–221 tok/s in a single run on
+  this box. `--metric cpu` reads child CPU time, so contention shows up as spread in wall but barely
+  moves it. Use it for any A/B, and interleave the configs (paired runs beat two samples minutes apart).
 
 ## Security ledger
 
@@ -137,12 +148,20 @@ Noise notes that future measurement must respect:
 - [x] ~~Commit the turn's work~~ — `31cb987` (fixes) and `7af4f00` (bench matrix).
 - [x] ~~Resolve the 5–6 thread region~~ — 6-thread CPU cost 3.27 → 1.445 cpu-s by cutting the idle
   spin budget to 100 (`8c35b53`); `LLZ_CHUNKS` swept and left at 4.
-- [ ] **The remaining 6-thread wall-clock question** still needs an idle box: with the spin fix the t6
-  median (217.8) is close to t4 (234.7) but both spreads are 15–23%. Only worth doing when the other
-  agent loops are quiet; use `--metric cpu` to keep the comparison honest.
-- [ ] **Prefill is now the weaker half** (216.7 tok/s vs 242 decode at t4): it is one dispatch per
-  layer with no reuse, so it is probably the same spin/barrier issue at a larger grain — profile
-  before touching it.
+- [ ] **Batched prefill — the biggest remaining lever.** Prefill is token-at-a-time, so every prompt
+  token re-reads all ~86 MiB of weights: 512 tokens is ~44 GB of traffic (~3.1 s at ~165 tok/s), while
+  the 16-token decode that follows takes 0.12 s. A batched GEMV (B=8 over prompt tokens) reads the
+  weights once per 8 tokens. Needs: a batched Q4_0/Q8_0 kernel (B accumulators per weight block),
+  causal masking inside the batch (token t may only attend to ≤ t), per-token KV writes, logits only
+  for the last token. **Do not half-implement it**: start with the acceptance test and the kernel
+  signature, not with edits to `forward`.
+- [ ] `--kv-iquf` is slower than f32 KV at every context measured; it exists for footprint. Decide
+  whether to keep it experimental or call it out in `--help` (README already says so).
+- [ ] Softmax `exp` is a few percent of a long-context step (61k calls/token at 512 ctx); vectorising
+  it is the next small win after batching, and it must be checked against the ABI numerics first.
+- [ ] `qkv_gemv` runs at 13.5 GB/s against the ~19 GB/s ceiling because it is three separate
+  dispatches per layer. Fusing them is worth ~2–3% at ctx=1; it touches unsafe pointer plumbing, so
+  it needs the paired-A/B protocol to justify itself.
 - [ ] **README perf campaign** — README says 231.9 tok/s Q4_0 t4 and 1.6 ms / 80.6 GFLOPS at 6
   threads; the quiet-box medians here are 241.7 tok/s and 0.752 ms. The README is now conservative
   rather than wrong; re-measure before editing either way.
@@ -162,14 +181,47 @@ Noise notes that future measurement must respect:
 
 ## Next best action
 
-1. **Prefill is now the weaker half of decode** (216.7 vs 242 tok/s at t4): one dispatch per layer with
-   no reuse, so the same barrier/spin cost is paid at a bigger grain. Profile it (`--field prefill` in
-   `bench_matrix.py`) and try one change — then re-measure with `--metric cpu`.
-2. Extend `tools/fuzz_gguf.py` to the QUF writer (`quf build` on hostile input, not just the reader)
-   and raise `--cases` in a `build.sh` step.
-3. Then a fresh Sailfish round on the Q4_0 GEMV inner loop, with the 1-thread row as the instrument.
+1. **Design + start batched prefill** (biggest lever: ~3.1 s → well under 1 s for a 512-token prompt).
+   Write the acceptance test first (`--prompt-tokens 512` prefill tok/s, interleaved with
+   `bench_matrix.py`) and the batched-kernel signature, then the Zig kernel, then the Rust batch path.
+   Never leave `forward` half-converted.
+2. Cheap warm-up while thinking: re-run the clean baseline now that Smart App Control is off
+   (`bench_matrix.py --threads 1,2,4,6 --rounds 5`, ctx=1 and 512) so the ledger holds one
+   uncontaminated set of rows.
+3. Then softmax-exp vectorisation or the qkv dispatch fusion, whichever a re-profile puts on top.
 
 ## Log — append only, newest first
+
+### 2026-11-17 05:15 — acceptance harness for batched prefill; clean baseline blocked
+- Changed: `tools/bench_matrix.py` gained `--args` (extra `llz bench` flags), because the next work item's
+  acceptance is a prefill rate at a **fixed context** and the tool could not express one.
+- Ran: `--field prefill --args "--prompt-tokens 512"` → 140.2 tok/s median (18.7% spread);
+  `--env LLZ_SPIN=100,20000 --metric cpu` → 1.102 vs 1.760 cpu-s, verdict **real** (+59.6%), an
+  independent re-confirmation of `8c35b53` from a different metric. A full 1/2/4/6 baseline attempt
+  came back unusable (t4 samples 52.2–179.3, 82% spread) because the peer loops were compiling; every
+  delta was labelled noise and nothing was recorded as a number.
+- Committed: `3fe1bc6`.
+- Learned: the matrix tool's noise verdict is worth trusting precisely because it refused to report a
+  story from that baseline run. CPU-seconds stayed stable (11–13% spread) while wall swung 3.4x.
+- Next: batched prefill — acceptance test first, then the kernel, then the batch path.
+
+### 2026-11-17 04:55 — profiler, attention fix (+36% long-context decode), docs
+- Changed: `crates/llz/src/model.rs` (opt-in `LLZ_PROFILE` phase ticker), `bench.rs`/`main.rs`
+  (`--prompt-tokens`, context printed, profile printed), `kernels/src/ops.zig` (QK dot to 8 lanes),
+  `README.md` (measured long-context rows, paired before/after, knobs, verification tools).
+- Ran: profiler → ctx=1 ffn 49.9%/logits 17.6%/qkv 15.1%/attn 6.9%; ctx=512 (prefill-heavy) attn 45.3%.
+  Paired A/B with both binaries built and interleaved: prefill@512 115.1→133.4 (+16%, 5/5 pairs),
+  decode@512 78.8→107.2 (+36%, 4/4), ctx=1 decode 199.4→204.1 (+2%, 3/3). `--kv-iquf` measured 2–3x
+  **slower**. Gates: `build.sh` exit 0 twice after the user turned Smart App Control off, ABI CHECK OK,
+  18 tests, clippy 0.
+- Committed: `8aa799a` (profiler), `907cd5d` (`--prompt-tokens`), `059fe39` (QK vectorisation),
+  `cbb5161` (README).
+- Learned: (1) a profiler that mixes prefill and decode steps misleads — "attention is 45% of decode"
+  was mostly prefill steps; measure the regime you claim. (2) The attention dot was the only
+  unvectorised kernel in the file and stayed invisible for the whole life of the bench because the
+  bench only ever used a 1-token prompt. (3) Two samples minutes apart said the fix made prefill
+  slower; paired interleaved runs said +16% — never A/B without pairing.
+- Next: batched prefill (design + acceptance test first).
 
 ### 2026-11-17 04:20 — perf round: idle spin cut 20k → 100, and a QUF fuzz pass
 - Changed: `crates/llz/src/backend/cpu.rs` (`DEFAULT_SPIN` 20_000 → 100, `LLZ_SPIN` override),
