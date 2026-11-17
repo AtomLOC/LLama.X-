@@ -58,6 +58,19 @@ are measured here, because a single number hides the second regime entirely.
 | decode, 512-token prompt | 107 | same, `--prompt-tokens 512` |
 | prefill, 512-token prompt | 133 | same |
 
+Prompt processing does not have to cost one full pass over the weights per token:
+`forward_pair` runs two adjacent positions through each matrix together. Measured
+at 512 prompt tokens, 4 threads, alternating runs against `LLZ_NO_PAIR=1` on the
+same binary:
+
+| prefill, 512-token prompt | before | after | |
+|---|---|---|---|
+| median | 115.5 | **208.3** tok/s | +80% |
+| per round | — | 4/4 rounds faster | |
+
+The output is unchanged, not merely close: with pairing on and off the logits
+checksum and top-5 are identical and a greedy run produces the same text.
+
 These were taken with both builds interleaved round-robin (5 rounds) because a
 sequential A/B on a busy machine invents differences: the pair below is the
 same source before and after the attention fix.
@@ -83,7 +96,9 @@ Two related facts worth knowing before trusting a decode number:
   decode breakdown, `LLZ_SPIN` sets the pool's spin budget (default 100 — at
   20_000 an idle 6-thread pool burned 2.26x the CPU for the same tokens),
   `LLZ_CHUNKS` sets chunks per thread (default 4, measured best), and
-  `LLZ_PAR_THRESHOLD` sets the minimum work before a GEMV goes parallel.
+  `LLZ_PAR_THRESHOLD` sets the minimum work before a GEMV goes parallel, and
+  `LLZ_NO_PAIR=1` forces the one-token-per-pass prefill path (used to prove the
+  paired path is bit-identical).
 
 **Numerics**: logits from the Rust/Zig engine match an independent Python
 forward pass written from the math (`tools/ref_forward.py`) exactly to 6
@@ -272,8 +287,9 @@ activation-quantization pass instead of re-quantizing per matrix.
   llama.cpp.
 - **Architectures**: `llama` family only (LLaMA 1/2/3 layout, TinyLlama,
   SmolLM, stories). No MoE, no MLA, no Phi/Gemma/Qwen-specific graphs.
-- **Prefill is token-at-a-time**, so prompt processing is slower than a batched
-  GEMM implementation.
+- **Prefill runs two tokens per pass, not a batched GEMM.** Weights are read once
+  for a pair of prompt tokens instead of once per token (+80% prefill at 512
+  tokens, measured below), but a real batched GEMM would reuse them far more.
 - **iGPU and NPU do not execute the graph.** The iGPU kernel path is real and
   numerically verified, but layers still run on the CPU; the NPU is only
   inventoried.
