@@ -1,6 +1,6 @@
 # CONTEXT
 
-_Updated: 2026-11-17 08:45 · commits 8aa799a…38c9fe4 · turn 8 (argon)_
+_Updated: 2026-11-17 09:20 · commits 8aa799a…09f2af1 · turn 8 (argon)_
 
 ## State — what is true right now
 
@@ -113,8 +113,7 @@ Noise notes that future measurement must respect:
   **3.27 cpu-s with the old 20k spin budget and 1.445 cpu-s with 100** — the excess was idle spin, not
   kernel work. Wall-clock unchanged to better, so 100 is the default (`LLZ_SPIN` overrides).
   `LLZ_CHUNKS` was swept too (1/4/8/16): the default 4 already wins at t4 within noise — do not retry.
-- **Long context is a different workload.** 512-token prompt, 4 threads, paired A/B of the QK-dot fix:
-  prefill 115.1 → **133.4** tok/s, decode 78.8 → **107.2** tok/s, ctx=1 decode 199.4 → 204.1. Attention
+- **Long context is a different workload.** 512-token prompt, 4 threads, paired A/B of the QK-dot fix:  prefill 115.1 → **133.4** tok/s, decode 78.8 → **107.2** tok/s, ctx=1 decode 199.4 → 204.1. Attention
   fell from 45.3% to 33.6% of a long-context step; what is left is the FFN at the ~19 GB/s ceiling.
 - **`--kv-iquf` is a memory trade, not a speed one:** at 512 ctx it costs 2–3x decode (23–49 vs
   85–95 tok/s) because every attention read dequantizes. It buys KV footprint, nothing else.
@@ -184,18 +183,35 @@ Noise notes that future measurement must respect:
 
 ## Next best action
 
-1. **Extend the chunk width to 4** — the +80% from width 2 says the shape works; four activations per
-   weight block (four accumulators per row, two rows in flight) is the next question. Same acceptance:
-   identical logits under `LLZ_NO_PAIR=1`, then prefill tok/s alternating. Watch for register spills;
-   if it does not win, the honest answer is that width 2 is the sweet spot.
-2. **Quiet-box campaign**: everything measured since `8aa799a` was taken with agents compiling. Re-run
-   `--threads 1,2,4,6 --rounds 5` at ctx=1 and 512, plus the pair-kernel microbench, and only then
-   update the README table wholesale.
-3. Then: KV-cache layout (the V loop re-reads rows per head), or `--kv-iquf`'s fate.
+1. **Quiet-box campaign** — everything measured since `8aa799a` was taken while other agents compiled.
+   Re-run `--threads 1,2,4,6 --rounds 5` at ctx=1 and 512 with `--exe-b` against the pre-batching build,
+   then update the README table wholesale. The chunk-2 prefill row is the one number worth confirming
+   first (+80% was paired 4/4, which is strong, but it was a loaded box).
+2. **Explain the iGPU interaction.** A CPU-only call added to `bench-kernels` made the next OpenCL
+   `clEnqueueReadBuffer` return -5 (CL_OUT_OF_RESOURCES), reproducibly; removing the call fixed it. The
+   quad kernel itself passes its bit-exactness test, so something about that ordering is wrong, and a
+   path that fails when preceded by unrelated CPU work is a real bug even if the trigger is gone.
+3. The V accumulation loop in `attnHead` re-reads KV rows per head; a head-major KV layout would make it
+   one pass. Long-context decode is the regime where that matters.
 4. `--kv-iquf` still forces the single-token prefill path and is 2-3x slower at decode; it exists for
    footprint.
 
 ## Log — append only, newest first
+
+### 2026-11-17 09:20 — chunk width generalised; width 4 measured and rejected
+- Changed: `kernels/src/gemv.zig` (`gemvQ4_0Chunk(comptime C)`, `gemvQ4_0Quad`, quad test),
+  `kernels/src/root.zig` (`llz_gemv_q4_0_quad` export). No model change: width 4 is not used.
+- Ran: 1-thread 16384x4096 per token — single 2.192, pair 2.279, **quad 2.515 ms** → width 4 loses and
+  the pair is not faster than single on one thread. Gate: `build.sh` exit 0, ABI CHECK OK, 21 tests,
+  clippy 0; the iGPU rows ran again after the probe was removed.
+- Committed: `09f2af1`.
+- Learned: (1) The +80% prefill win is a **multi-thread** effect: halving bytes matters when several
+  threads saturate DRAM, not when one thread is latency-bound. That corrects the earlier guess that
+  batching was simply "less traffic = faster". (2) A temporary CPU-side probe in `bench-kernels` made
+  the following OpenCL rows fail with `clEnqueueReadBuffer = -5`, reproducibly, while the same binary
+  without the probe passed — removed rather than shipped; the interaction is unexplained and recorded
+  as an open bug, not as noise.
+- Next: quiet-box campaign; then explain the iGPU ordering bug.
 
 ### 2026-11-17 08:45 — vector exp in softmax
 - Changed: `kernels/src/ops.zig` (`expV`, used by `softmaxInplace`, plus 2 kernel tests).
