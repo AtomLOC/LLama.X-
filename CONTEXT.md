@@ -1,6 +1,6 @@
 # CONTEXT
 
-_Updated: 2026-11-17 06:20 · commits 8aa799a…137f7b5 · turn 8 (argon)_
+_Updated: 2026-11-17 07:05 · commits 8aa799a…4ff30b9 · turn 8 (argon)_
 
 ## State — what is true right now
 
@@ -181,18 +181,32 @@ Noise notes that future measurement must respect:
 
 ## Next best action
 
-1. **Settle whether paired GEMV is worth wiring in** — it is built, linked and bit-exact (`137f7b5`) but
-   unmeasured. Needs a quiet box, `bench-kernels --threads 1` twice, looking at the two `zig pair` rows
-   against `zig kernels, 1 thread` (the alternating measurement is already in place). If pair per token
-   is not clearly better, the MLP hypothesis gets tested by keeping four **rows** in flight with two
-   tokens (8 accumulators) instead of two rows.
-2. Only then the chunk-2 prefill path in `model.rs` (per layer: norms, qkv pair, rope, kv write,
-   attention per position with a causal bound, attn_out pair, FFN pair). Acceptance: token-for-token
-   identical logits against the single-token path, plus prefill tok/s at `--prompt-tokens 512`.
-3. Cheap wins that do not need a quiet box: softmax-exp vectorisation, qkv dispatch fusion.
+1. **Chunk-2 prefill in `model.rs`** — the paired kernels and the fused multi-matrix round are both
+   in place (`137f7b5`, `4ff30b9`), so the graph change is the remaining work: per layer, norms and
+   qkv/attn_out/FFN through the multi-matrix round for both positions, attention per position with a
+   causal bound, KV write per position. Acceptance is **token-for-token identical logits** against the
+   single-token path (the `logits` subcommand plus a checksum comparison works), then prefill tok/s.
+2. Settle the paired-GEMV speed question on a **quiet** box before making it the default
+   (`bench-kernels --threads 1`, pair rows vs `zig kernels, 1 thread`).
+3. Cheap wins: softmax-exp vectorisation.
 4. Re-run the clean baseline (`--threads 1,2,4,6 --rounds 5`, ctx=1 and 512) when the box is idle.
 
 ## Log — append only, newest first
+
+### 2026-11-17 07:05 — fused qkv/gate-up round, and the `.quf` panic it found
+- Changed: `crates/llz/src/backend/cpu.rs` (`gemv_multi_prepared`, variant-based fast-path probes),
+  `crates/llz/src/model.rs` (qkv + gate/up through one round), `crates/llz/src/tests.rs` (2 tests).
+- Ran: `build.sh` **failed** at the QUF round trip with `panicked at cpu.rs: raw blocks` → `.quf` model
+  dead on every run; fixed; `build.sh` exit 0, ABI CHECK OK, **20 tests**, clippy 0. Numerics: logits
+  dump and checksum `8.17519528` identical to the pre-fusion binary and across t1/t2/t3/t4/t6.
+  Performance: CPU-seconds 1.12 vs 1.12 (0.0%, spreads 30-38%) — below resolution; box later degraded
+  to ~0.19 s/step.
+- Committed: `4ff30b9`.
+- Learned: `Weight::Quf::dtype()` answers with the **base** format, so any "can this take the block
+  fast path?" test must look at the weight variant. The fused path therefore panicked on every QUF
+  model while 19 unit tests passed — the integration gate (`build.sh`'s QUF round trip) was the only
+  thing that saw it. New tests push QUF through both new entry points deliberately.
+- Next: chunk-2 prefill (identical-logits acceptance).
 
 ### 2026-11-17 06:20 — pair kernel through the pool; a measurement bias found and fixed
 - Changed: `kernels/src/{gemv,root}.zig` (pair ABI + a frame-size fix), `crates/llz/src/backend/cpu.rs`
