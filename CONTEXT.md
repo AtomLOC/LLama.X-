@@ -1,6 +1,6 @@
 # CONTEXT
 
-_Updated: 2026-11-17 05:15 · commits 8aa799a…3fe1bc6 · turn 7 (argon)_
+_Updated: 2026-11-17 05:50 · commits 8aa799a…cff8a66 · turn 8 (argon)_
 
 ## State — what is true right now
 
@@ -181,16 +181,32 @@ Noise notes that future measurement must respect:
 
 ## Next best action
 
-1. **Design + start batched prefill** (biggest lever: ~3.1 s → well under 1 s for a 512-token prompt).
-   Write the acceptance test first (`--prompt-tokens 512` prefill tok/s, interleaved with
-   `bench_matrix.py`) and the batched-kernel signature, then the Zig kernel, then the Rust batch path.
-   Never leave `forward` half-converted.
-2. Cheap warm-up while thinking: re-run the clean baseline now that Smart App Control is off
-   (`bench_matrix.py --threads 1,2,4,6 --rounds 5`, ctx=1 and 512) so the ledger holds one
-   uncontaminated set of rows.
+1. **Wire the paired kernels into prefill** (primitive is done and bit-exact, `cff8a66`). Needs a
+   `dispatch_pair` in `cpu.rs` (two activation buffers, one weight stream, same row splitting),
+   then a chunk-2 prefill path in `model.rs`: per layer, attn_norm/qkv/rope/kv_write for both
+   positions, attention per position (t may only attend to <= t), then attn_out, ffn_norm and the
+   three FFN GEMVs batched. Acceptance: `bench_matrix.py --args "--prompt-tokens 512" --exe-b`
+   versus the current build, and **token-for-token identical logits** against the single-token path.
+2. Re-run the clean baseline now that the leftover headless browser is gone
+   (`--threads 1,2,4,6 --rounds 5`, ctx=1 and 512).
 3. Then softmax-exp vectorisation or the qkv dispatch fusion, whichever a re-profile puts on top.
 
 ## Log — append only, newest first
+
+### 2026-11-17 05:50 — paired GEMV kernels, honest spin result, browser cleanup
+- Changed: `kernels/src/gemv.zig` (`gemvQ4_0Pair`, `gemvQ8_0Pair` + 2 bit-exact tests),
+  `crates/llz/src/backend/cpu.rs` (caller spin now uses the `LLZ_SPIN` budget), `tools/bench_matrix.py`
+  (`--exe-b` to interleave two binaries).
+- Ran: `zig build test` green; `build.sh` exit 0, ABI CHECK OK, 18 tests, clippy 0. Paired A/B of the
+  caller-spin change (`--metric cpu`, 5 rounds): t4 1.47→1.41 (+4.4% noise), t6 1.78→1.81 (+1.7%
+  inside spread) — **no win**, kept only so `LLZ_SPIN` means what it documents.
+- Committed: `cff8a66`.
+- Learned: `yield_now` is not free on Windows when nothing else is runnable, so the earlier −25% CPU
+  from `LLZ_SPIN=100` came entirely from the workers; the caller's spin was never the cost it looked
+  like. Also: a leftover **headless Edge** (temp profile, CDP on 9222) was running through several
+  measurement sessions and was killed, then restarted at the user's correction — do not touch browser
+  processes I did not start.
+- Next: `dispatch_pair` + chunk-2 prefill.
 
 ### 2026-11-17 05:15 — acceptance harness for batched prefill; clean baseline blocked
 - Changed: `tools/bench_matrix.py` gained `--args` (extra `llz bench` flags), because the next work item's
