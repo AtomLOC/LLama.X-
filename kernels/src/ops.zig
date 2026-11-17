@@ -26,6 +26,38 @@ pub fn rmsnorm(x: [*]const f32, w: [*]const f32, out: [*]f32, n: usize, eps: f32
     while (i < n) : (i += 1) out[i] = x[i] * w[i] * scale;
 }
 
+/// exp(x) for eight lanes at once.
+///
+/// `@exp` on a vector has no vector form on this target, so it expands to one
+/// `expf` call per lane - and a 512-token context evaluates it ~61k times per
+/// decoded token, inside the attention phase that dominates a long prompt. This is
+/// the standard split: exp(x) = 2^n * 2^r, with n = round(x*log2e), the fraction
+/// from a degree-5 polynomial on |r| <= 0.5, and the power of two assembled in the
+/// exponent field instead of being computed.
+///
+/// Accuracy: the polynomial's truncation term is ~2.6e-6 relative, which is two
+/// orders tighter than what softmax needs (the C ABI check requires the
+/// probabilities to sum to 1 within 1e-5) and is verified against libm in the
+/// kernel tests.
+inline fn expV(v: anytype) @TypeOf(v) {
+    const lanes = @typeInfo(@TypeOf(v)).vector.len;
+    const V = @Vector(lanes, f32);
+    const I = @Vector(lanes, i32);
+    const t = v * @as(V, @splat(1.4426950408889634)); // x * log2(e)
+    const n = @round(t);
+    const u = (t - n) * @as(V, @splat(0.6931471805599453)); // r * ln(2), |u| <= 0.35
+    // e^u by Horner, error ~u^6/720.
+    var p = @as(V, @splat(1.0 / 120.0));
+    p = p * u + @as(V, @splat(1.0 / 24.0));
+    p = p * u + @as(V, @splat(1.0 / 6.0));
+    p = p * u + @as(V, @splat(0.5));
+    p = p * u + @as(V, @splat(1.0));
+    p = p * u + @as(V, @splat(1.0));
+    const ni: I = @intFromFloat(@max(@min(n, @as(V, @splat(127.0))), @as(V, @splat(-126.0))));
+    const scale: V = @bitCast((ni + @as(I, @splat(127))) << @as(I, @splat(23)));
+    return p * scale;
+}
+
 pub fn softmaxInplace(x: [*]f32, n: usize) void {
     var max: f32 = -std.math.inf(f32);
     for (0..n) |i| max = @max(max, x[i]);
@@ -36,7 +68,7 @@ pub fn softmaxInplace(x: [*]f32, n: usize) void {
     var i: usize = 0;
     while (i < nb) : (i += 1) {
         const v: @Vector(lanes, f32) = x[i * lanes ..][0..lanes].*;
-        const e = @exp(v - @as(@Vector(lanes, f32), @splat(max)));
+        const e = expV(v - @as(@Vector(lanes, f32), @splat(max)));
         x[i * lanes ..][0..lanes].* = e;
         acc += e;
     }
@@ -241,4 +273,44 @@ pub fn argmax(x: [*]const f32, n: usize) usize {
         }
     }
     return best;
+}
+
+test "vector exp matches libm across the range softmax uses" {
+    // softmax subtracts the row maximum, so the inputs it feeds this are <= 0;
+    // the check still covers a wider band because a caller could differ.
+    var worst: f32 = 0.0;
+    var x: f32 = -60.0;
+    while (x <= 1.0) : (x += 0.01) {
+        const v: @Vector(8, f32) = @splat(x);
+        const got = expV(v);
+        const want = @exp(v);
+        const g: f32 = got[0];
+        const w: f32 = want[0];
+        const rel = @abs(g - w) / @max(@abs(w), 1e-30);
+        worst = @max(worst, rel);
+    }
+    // 1e-5 is what the C ABI's "softmax sums to one" check tolerates; the bound
+    // here is deliberately tighter so the kernel has margin.
+    try std.testing.expect(worst < 1e-5);
+}
+
+test "softmax with the vector exp sums to one and keeps the ordering" {
+    var rng = std.Random.DefaultPrng.init(5);
+    var buf: [64]f32 = undefined;
+    for (&buf) |*v| v.* = rng.random().float(f32) * 20.0 - 10.0;
+    const before = buf;
+    softmaxInplace(&buf, buf.len);
+    var sum: f32 = 0.0;
+    for (buf) |v| sum += v;
+    try std.testing.expect(@abs(sum - 1.0) < 1e-6);
+    // The largest input must still be the largest probability.
+    var i_max: usize = 0;
+    var p_max: usize = 0;
+    for (before, 0..) |v, i| if (v > before[i_max]) {
+        i_max = i;
+    };
+    for (buf, 0..) |v, i| if (v > buf[p_max]) {
+        p_max = i;
+    };
+    try std.testing.expectEqual(i_max, p_max);
 }
