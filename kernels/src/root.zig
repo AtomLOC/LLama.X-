@@ -96,6 +96,22 @@ export fn llz_gemv_q4_0_pair(
     gemv.gemvQ4_0Pair(w, xq8a, xq8b, ya, yb, n_out, k);
 }
 
+export fn llz_gemv_q4_0_quad(
+    w: [*]const u8,
+    xq8a: [*]const u8,
+    xq8b: [*]const u8,
+    xq8c: [*]const u8,
+    xq8d: [*]const u8,
+    ya: [*]f32,
+    yb: [*]f32,
+    yc: [*]f32,
+    yd: [*]f32,
+    n_out: usize,
+    k: usize,
+) callconv(.c) void {
+    gemv.gemvQ4_0Quad(w, xq8a, xq8b, xq8c, xq8d, ya, yb, yc, yd, n_out, k);
+}
+
 export fn llz_gemv_q8_0_pair(
     w: [*]const u8,
     xq8a: [*]const u8,

@@ -763,20 +763,95 @@ fn gemvPairFast(
     }
 }
 
-/// Two activations, one weight stream: `y0 = W*x0` and `y1 = W*x1`.
+/// `C` activations against one weight stream, one pass over the weights.
 ///
-/// Prefill currently walks the prompt one token at a time, so every token
-/// re-reads the whole matrix — 86 MiB per token for a 135M model, which is why a
-/// 512-token prompt costs ~3 s while the decode that follows costs 0.12 s. The
-/// weights, not the arithmetic, are the scarce resource, so the cheapest fix is
-/// to carry a second activation vector on the same weight stream.
+/// Prefill used to walk the prompt one token at a time, so every token re-read the
+/// whole matrix - ~44 GB of weights for a 512-token prompt on a 135M model. The
+/// weights, not the arithmetic, are the scarce resource, so the fix is to carry
+/// several activation vectors on the same weight stream. `C = 2` is what the model
+/// uses (chunked prefill); `C = 4` exists to answer whether a wider chunk pays for
+/// the extra registers.
 ///
-/// Each row keeps the same block order and the same lane order as `gemvQ4_0`,
-/// so every output is bit-identical to calling it twice; only the load traffic
-/// changes. Two rows are in flight instead of four because each row now holds
-/// two accumulators (2 tokens x 2 rows = the same four vector registers as
-/// before), which keeps the register pressure and the number of independent
-/// weight streams unchanged.
+/// Each row keeps the same block order and the same lane order as `gemvQ4_0`, so
+/// every output is bit-identical to calling it `C` times; only the load traffic
+/// changes. Two weight rows stay in flight whatever `C` is, which is the knob that
+/// traded memory-level parallelism for byte reuse when `C = 2` measured about
+/// +11% per token on its own.
+pub fn gemvQ4_0Chunk(
+    comptime C: usize,
+    w: [*]const u8,
+    xs: [C][*]const u8,
+    ys: [C][*]f32,
+    n_out: usize,
+    k: usize,
+) void {
+    const nb = k / quant.BLOCK;
+    const rbytes = nb * quant.Q4_0_BYTES;
+    // 128 blocks = 4096 columns, which covers every model in the test set and
+    // costs 512 B per activation. Kept small deliberately: a frame past one page
+    // makes the compiler emit a `___chkstk_ms` stack probe that the MSVC CRT does
+    // not export, and the Rust link then fails with an unresolved external that
+    // looks like a missing kernel export.
+    var bias: [C][128]f32 = undefined;
+    const buffered = nb <= bias[0].len;
+    if (buffered) {
+        inline for (0..C) |c| q4Bias(xs[c], nb, &bias[c]);
+    }
+
+    var row: usize = 0;
+    while (row + 2 <= n_out) : (row += 2) {
+        const w0 = w + row * rbytes;
+        const w1 = w0 + rbytes;
+        var a0: [C]acc_t = undefined;
+        var a1: [C]acc_t = undefined;
+        var c0: [C]f32 = undefined;
+        var c1: [C]f32 = undefined;
+        inline for (0..C) |c| {
+            a0[c] = @splat(0.0);
+            a1[c] = @splat(0.0);
+            c0[c] = 0.0;
+            c1[c] = 0.0;
+        }
+        var b: usize = 0;
+        while (b < nb) : (b += 1) {
+            const o = b * quant.Q4_0_BYTES;
+            if (b + 2 < nb) {
+                @prefetch(w0 + o + 2 * quant.Q4_0_BYTES, .{ .locality = 2 });
+                @prefetch(w1 + o + 2 * quant.Q4_0_BYTES, .{ .locality = 2 });
+            }
+            inline for (0..C) |c| {
+                const xp = xs[c] + b * quant.Q8_0_BYTES;
+                const bias_c = if (buffered) bias[c][b] else q4BiasOne(xp);
+                a0[c] = q4Block(a0[c], w0 + o, xp, bias_c, &c0[c]);
+                a1[c] = q4Block(a1[c], w1 + o, xp, bias_c, &c1[c]);
+            }
+        }
+        inline for (0..C) |c| {
+            ys[c][row] = @reduce(.Add, a0[c]) - c0[c];
+            ys[c][row + 1] = @reduce(.Add, a1[c]) - c1[c];
+        }
+    }
+    while (row < n_out) : (row += 1) {
+        const wrow = w + row * rbytes;
+        var acc: [C]acc_t = undefined;
+        var corr: [C]f32 = undefined;
+        inline for (0..C) |c| {
+            acc[c] = @splat(0.0);
+            corr[c] = 0.0;
+        }
+        var b: usize = 0;
+        while (b < nb) : (b += 1) {
+            const o = b * quant.Q4_0_BYTES;
+            inline for (0..C) |c| {
+                const xp = xs[c] + b * quant.Q8_0_BYTES;
+                const bias_c = if (buffered) bias[c][b] else q4BiasOne(xp);
+                acc[c] = q4Block(acc[c], wrow + o, xp, bias_c, &corr[c]);
+            }
+        }
+        inline for (0..C) |c| ys[c][row] = @reduce(.Add, acc[c]) - corr[c];
+    }
+}
+
 pub fn gemvQ4_0Pair(
     w: [*]const u8,
     xq0: [*]const u8,
@@ -786,92 +861,24 @@ pub fn gemvQ4_0Pair(
     n_out: usize,
     k: usize,
 ) void {
-    const nb = k / quant.BLOCK;
-    const rbytes = nb * quant.Q4_0_BYTES;
-    // 128 blocks = 4096 columns, which covers every model in the test set and
-    // costs 512 B per buffer. It is deliberately smaller than `gemvQ4_0`'s 512
-    // entries: two 2 KB buffers push this function's frame past a page, and a
-    // >4 KB frame makes the compiler emit a `___chkstk_ms` stack probe, which
-    // the MSVC CRT does not export - the Rust link then fails with an
-    // unresolved external that looks like a missing kernel export.
-    var bias0: [128]f32 = undefined;
-    var bias1: [128]f32 = undefined;
-    const buffered = nb <= bias0.len;
-    if (buffered) {
-        q4Bias(xq0, nb, &bias0);
-        q4Bias(xq1, nb, &bias1);
-    }
+    gemvQ4_0Chunk(2, w, .{ xq0, xq1 }, .{ y0, y1 }, n_out, k);
+}
 
-    // Both tokens for one weight row.
-    const RowPair = struct {
-        inline fn run(
-            row: [*]const u8,
-            xq0_: [*]const u8,
-            xq1_: [*]const u8,
-            nb_: usize,
-            buffered_: bool,
-            bias0_: []const f32,
-            bias1_: []const f32,
-        ) [2]f32 {
-            var a0: acc_t = @splat(0.0);
-            var a1: acc_t = @splat(0.0);
-            var c0: f32 = 0.0;
-            var c1: f32 = 0.0;
-            var b: usize = 0;
-            while (b < nb_) : (b += 1) {
-                const o = b * quant.Q4_0_BYTES;
-                const xp0 = xq0_ + b * quant.Q8_0_BYTES;
-                const xp1 = xq1_ + b * quant.Q8_0_BYTES;
-                if (b + 2 < nb_) @prefetch(row + o + 2 * quant.Q4_0_BYTES, .{ .locality = 2 });
-                const bias0_v = if (buffered_) bias0_[b] else q4BiasOne(xp0);
-                const bias1_v = if (buffered_) bias1_[b] else q4BiasOne(xp1);
-                a0 = q4Block(a0, row + o, xp0, bias0_v, &c0);
-                a1 = q4Block(a1, row + o, xp1, bias1_v, &c1);
-            }
-            return .{ @reduce(.Add, a0) - c0, @reduce(.Add, a1) - c1 };
-        }
-    };
-
-    var row: usize = 0;
-    while (row + 2 <= n_out) : (row += 2) {
-        const w0 = w + row * rbytes;
-        const w1 = w0 + rbytes;
-        // Interleave the two rows so the block loop stays shared: both rows see
-        // the same activation blocks, so the activation fetch is amortised twice.
-        var a00: acc_t = @splat(0.0);
-        var a01: acc_t = @splat(0.0);
-        var a10: acc_t = @splat(0.0);
-        var a11: acc_t = @splat(0.0);
-        var c00: f32 = 0.0;
-        var c01: f32 = 0.0;
-        var c10: f32 = 0.0;
-        var c11: f32 = 0.0;
-        var b: usize = 0;
-        while (b < nb) : (b += 1) {
-            const o = b * quant.Q4_0_BYTES;
-            const xp0 = xq0 + b * quant.Q8_0_BYTES;
-            const xp1 = xq1 + b * quant.Q8_0_BYTES;
-            if (b + 2 < nb) {
-                @prefetch(w0 + o + 2 * quant.Q4_0_BYTES, .{ .locality = 2 });
-                @prefetch(w1 + o + 2 * quant.Q4_0_BYTES, .{ .locality = 2 });
-            }
-            const bias0_v = if (buffered) bias0[b] else q4BiasOne(xp0);
-            const bias1_v = if (buffered) bias1[b] else q4BiasOne(xp1);
-            a00 = q4Block(a00, w0 + o, xp0, bias0_v, &c00);
-            a01 = q4Block(a01, w0 + o, xp1, bias1_v, &c01);
-            a10 = q4Block(a10, w1 + o, xp0, bias0_v, &c10);
-            a11 = q4Block(a11, w1 + o, xp1, bias1_v, &c11);
-        }
-        y0[row] = @reduce(.Add, a00) - c00;
-        y1[row] = @reduce(.Add, a01) - c01;
-        y0[row + 1] = @reduce(.Add, a10) - c10;
-        y1[row + 1] = @reduce(.Add, a11) - c11;
-    }
-    while (row < n_out) : (row += 1) {
-        const r = RowPair.run(w + row * rbytes, xq0, xq1, nb, buffered, &bias0, &bias1);
-        y0[row] = r[0];
-        y1[row] = r[1];
-    }
+/// Four activations, one weight stream. Same contract as the pair.
+pub fn gemvQ4_0Quad(
+    w: [*]const u8,
+    xq0: [*]const u8,
+    xq1: [*]const u8,
+    xq2: [*]const u8,
+    xq3: [*]const u8,
+    y0: [*]f32,
+    y1: [*]f32,
+    y2: [*]f32,
+    y3: [*]f32,
+    n_out: usize,
+    k: usize,
+) void {
+    gemvQ4_0Chunk(4, w, .{ xq0, xq1, xq2, xq3 }, .{ y0, y1, y2, y3 }, n_out, k);
 }
 
 /// Q8_0 weights, two activations, one weight stream. Same contract as
@@ -996,4 +1003,31 @@ test "paired q8_0 gemv is bit-identical to two single calls" {
         try std.testing.expectEqual(single0[r], pair0[r]);
         try std.testing.expectEqual(single1[r], pair1[r]);
     }
+}
+
+test "quad gemv is bit-identical to four single calls" {
+    const n_out = 3;
+    const k = 3 * quant.BLOCK;
+    var rng = std.Random.DefaultPrng.init(17);
+    var w: [n_out * k]f32 = undefined;
+    var xs: [4][k]f32 = undefined;
+    for (&w) |*v| v.* = rng.random().float(f32) * 2.0 - 1.0;
+    for (&xs) |*x| for (x) |*v| {
+        v.* = rng.random().float(f32) * 2.0 - 1.0;
+    };
+
+    var wq: [n_out * 3 * quant.Q4_0_BYTES]u8 = undefined;
+    for (0..n_out) |r| quant.quantizeQ4_0(w[r * k ..][0..k], wq[r * 3 * quant.Q4_0_BYTES ..].ptr, k);
+    var xq: [4][3 * quant.Q8_0_BYTES]u8 = undefined;
+    for (0..4) |c| quant.quantizeQ8_0(&xs[c], &xq[c], k);
+
+    var single: [4][n_out]f32 = undefined;
+    for (0..4) |c| gemvQ4_0(&wq, &xq[c], &single[c], n_out, k);
+
+    var quad: [4][n_out]f32 = undefined;
+    gemvQ4_0Quad(&wq, &xq[0], &xq[1], &xq[2], &xq[3], &quad[0], &quad[1], &quad[2], &quad[3], n_out, k);
+
+    for (0..4) |c| for (0..n_out) |r| {
+        try std.testing.expectEqual(single[c][r], quad[c][r]);
+    };
 }
