@@ -652,14 +652,30 @@ fn cmd_ppl(args: &[String]) -> i32 {
 // ------------------------------------------------------------------ bench
 
 fn cmd_bench(args: &[String]) -> i32 {
-    let with_value = ["-n", "--tokens", "--threads", "--ctx", "--quf-base", "--kv-iquf"];
+    let with_value = [
+        "-n",
+        "--tokens",
+        "--threads",
+        "--ctx",
+        "--prompt-tokens",
+        "--quf-base",
+        "--kv-iquf",
+    ];
     let Some(path) = positional(args, &with_value).into_iter().next() else {
         eprintln!("usage: llz bench <model.gguf>");
         return 2;
     };
     let threads = parse_usize(args, "--threads", 0);
     let n = parse_usize(args, "-n", parse_usize(args, "--tokens", 64));
-    let r = match bench::model_bench(&path, threads, n, has(args, "--quf-base"), has(args, "--kv-iquf")) {
+    let prompt_tokens = parse_usize(args, "--prompt-tokens", 1);
+    let r = match bench::model_bench(
+        &path,
+        threads,
+        n,
+        has(args, "--quf-base"),
+        has(args, "--kv-iquf"),
+        prompt_tokens,
+    ) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("error: {e}");
@@ -669,6 +685,7 @@ fn cmd_bench(args: &[String]) -> i32 {
     println!("model      {} ({})", path, r.quant);
     println!("parameters {:.2}M", r.params as f64 / 1e6);
     println!("threads    {}", r.threads);
+    println!("context    {} tokens", r.ctx_tokens);
     println!(
         "prefill    {:.1} tok/s ({:.1} ms)",
         r.prefill_tps, r.prefill_ms

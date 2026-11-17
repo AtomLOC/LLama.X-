@@ -187,6 +187,9 @@ pub struct ModelBench {
     pub threads: usize,
     /// Phase breakdown, present only when `LLZ_PROFILE=1`.
     pub profile: Option<String>,
+    /// Prompt length the decode ran at, so a number can never be quoted without
+    /// the context it was measured at.
+    pub ctx_tokens: usize,
 }
 
 /// The load error is returned, not panicked: a corrupt model is an ordinary
@@ -197,6 +200,7 @@ pub fn model_bench(
     n_predict: usize,
     quf_base_only: bool,
     kv_iquf: bool,
+    prompt_tokens: usize,
 ) -> Result<ModelBench, String> {
     let mut model = Model::load(path, threads)?;
     model.kv_quant = kv_iquf;
@@ -211,8 +215,14 @@ pub fn model_bench(
         q.join(" ")
     };
     let params = model.cfg.params;
-    let mut runner = Runner::new(model, 512);
-    let prompt: Vec<u32> = vec![runner.model.cfg.bos];
+    // Decode cost depends on how much context the attention has to read, so the
+    // prompt length is an input, not an accident: a 1-token prompt measures the
+    // weights-bound regime only and never touches the KV traffic that dominates
+    // a long conversation. `--prompt-tokens` fills the context with BOS copies.
+    let prompt_len = prompt_tokens.max(1);
+    let n_ctx = prompt_len + n_predict + 8;
+    let mut runner = Runner::new(model, n_ctx);
+    let prompt: Vec<u32> = vec![runner.model.cfg.bos; prompt_len];
     let gp = GenParams { max_tokens: n_predict, temp: 0.0, top_k: 1, top_p: 1.0, repeat_penalty: 1.0, seed: 7 };
     let (_, stats) = runner.generate(&prompt, &gp, |_| {});
     let profile = runner.profile_report();
@@ -225,6 +235,7 @@ pub fn model_bench(
         quant,
         params,
         threads: runner.threads(),
+        ctx_tokens: prompt_len,
         profile,
     })
 }
