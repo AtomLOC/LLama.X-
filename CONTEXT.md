@@ -1,6 +1,6 @@
 # CONTEXT
 
-_Updated: 2026-11-17 07:05 · commits 8aa799a…4ff30b9 · turn 8 (argon)_
+_Updated: 2026-11-17 07:35 · commits 8aa799a…6f5e16f · turn 8 (argon)_
 
 ## State — what is true right now
 
@@ -192,6 +192,18 @@ Noise notes that future measurement must respect:
 4. Re-run the clean baseline (`--threads 1,2,4,6 --rounds 5`, ctx=1 and 512) when the box is idle.
 
 ## Log — append only, newest first
+
+### 2026-11-17 07:35 — two-token fused round (prefill primitive)
+- Changed: `crates/llz/src/backend/cpu.rs` (`gemv_multi_pair_prepared`), `crates/llz/src/tests.rs`
+  (`fused_pair_round_is_bit_identical_per_token`).
+- Ran: `build.sh` exit 0, ABI CHECK OK, **21 tests**, clippy 0. One `build.sh` run died with
+  `link.exe` exit `0xc0000142` (STATUS_DLL_INIT_FAILED) under load and then hung past 40 min; the same
+  command passed unchanged on retry, so it is the machine, not the tree.
+- Committed: `6f5e16f`.
+- Learned: the primitive had to be marked `#[allow(dead_code)]` with a reason because the bin target
+  cannot see the test that uses it - the project rule (item-scoped allow + why, never crate-level) is
+  the right shape for a primitive that lands one step before its caller.
+- Next: chunk-2 prefill in `model.rs`.
 
 ### 2026-11-17 07:05 — fused qkv/gate-up round, and the `.quf` panic it found
 - Changed: `crates/llz/src/backend/cpu.rs` (`gemv_multi_prepared`, variant-based fast-path probes),
