@@ -138,6 +138,10 @@ def parse_env(spec):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=os.path.join(ROOT, "build", "llz.exe"))
+    ap.add_argument("--exe-b", default="",
+                    help="second binary to compare against --exe in the same interleaved "
+                         "run. Two builds minutes apart is not an A/B: drift lands on "
+                         "whichever ran second.")
     ap.add_argument("--model", default=os.path.join(ROOT, "models", "smollm-135m-q4_0.gguf"))
     ap.add_argument("--tokens", type=int, default=64)
     ap.add_argument("--threads", default="1,2,3,4,5,6")
@@ -152,38 +156,47 @@ def main():
 
     if not os.path.exists(args.exe):
         sys.exit("no executable at %s - run build.sh first" % args.exe)
+    if args.exe_b and not os.path.exists(args.exe_b):
+        sys.exit("no executable at %s" % args.exe_b)
     lower_is_better = args.metric == "cpu"
     unit = "cpu-s" if lower_is_better else "%s tok/s" % args.field
     thread_counts = [int(t) for t in args.threads.split(",") if t.strip()]
     env_key, env_values = parse_env(args.env)
     extra = args.args.split() if args.args else []
-    # A config is one (threads, knob value) pair; the label is what the table shows.
+    # A config is one (binary, threads, knob value) triple; the label is what the
+    # table shows. With --exe-b the two builds alternate inside every round.
+    builds = [("A", args.exe)]
+    if args.exe_b:
+        builds.append(("B", args.exe_b))
     configs = []
-    for t in thread_counts:
-        for value, env in env_values:
-            name = "t%d" % t if value == "" else "t%d %s=%s" % (t, env_key, value)
-            configs.append((name, t, env))
-    samples = {name: [] for name, _, _ in configs}
+    for tag, exe in builds:
+        for t in thread_counts:
+            for value, env in env_values:
+                name = "t%d" % t if value == "" else "t%d %s=%s" % (t, env_key, value)
+                if args.exe_b:
+                    name = "%s %s" % (tag, name)
+                configs.append((name, t, env, exe))
+    samples = {name: [] for name, _, _, _ in configs}
 
     # One warmup per config, so page cache and thread-pool setup are paid before
     # the first measured round.
-    for name, t, env in configs:
-        run_once(args.exe, args.model, args.tokens, t, args.field, env, args.metric, extra)
+    for name, t, env, exe in configs:
+        run_once(exe, args.model, args.tokens, t, args.field, env, args.metric, extra)
 
     # Round-robin: config order is fixed inside a round and repeated, so drift
     # from background load lands on every config instead of on whichever one
     # happened to run first.
     for r in range(args.rounds):
-        for name, t, env in configs:
+        for name, t, env, exe in configs:
             samples[name].append(
-                run_once(args.exe, args.model, args.tokens, t, args.field, env, args.metric, extra))
+                run_once(exe, args.model, args.tokens, t, args.field, env, args.metric, extra))
         print("round %d/%d done" % (r + 1, args.rounds), file=sys.stderr)
 
     print()
     print("%-20s %9s %9s %9s %8s  %s" % ("config", "median", "min", "max", "spread", "samples"))
     print("-" * 76)
     rows = []
-    for name, _, _ in configs:
+    for name, _, _, _ in configs:
         vals = samples[name]
         med = statistics.median(vals)
         spread = (max(vals) - min(vals)) / med * 100.0

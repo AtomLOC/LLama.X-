@@ -762,3 +762,232 @@ fn gemvPairFast(
         y[row] = @reduce(.Add, ab) - cb + @reduce(.Add, ar) - cr;
     }
 }
+
+/// Two activations, one weight stream: `y0 = W*x0` and `y1 = W*x1`.
+///
+/// Prefill currently walks the prompt one token at a time, so every token
+/// re-reads the whole matrix — 86 MiB per token for a 135M model, which is why a
+/// 512-token prompt costs ~3 s while the decode that follows costs 0.12 s. The
+/// weights, not the arithmetic, are the scarce resource, so the cheapest fix is
+/// to carry a second activation vector on the same weight stream.
+///
+/// Each row keeps the same block order and the same lane order as `gemvQ4_0`,
+/// so every output is bit-identical to calling it twice; only the load traffic
+/// changes. Two rows are in flight instead of four because each row now holds
+/// two accumulators (2 tokens x 2 rows = the same four vector registers as
+/// before), which keeps the register pressure and the number of independent
+/// weight streams unchanged.
+pub fn gemvQ4_0Pair(
+    w: [*]const u8,
+    xq0: [*]const u8,
+    xq1: [*]const u8,
+    y0: [*]f32,
+    y1: [*]f32,
+    n_out: usize,
+    k: usize,
+) void {
+    const nb = k / quant.BLOCK;
+    const rbytes = nb * quant.Q4_0_BYTES;
+    var bias0: [512]f32 = undefined;
+    var bias1: [512]f32 = undefined;
+    const buffered = nb <= bias0.len;
+    if (buffered) {
+        q4Bias(xq0, nb, &bias0);
+        q4Bias(xq1, nb, &bias1);
+    }
+
+    // Both tokens for one weight row.
+    const RowPair = struct {
+        inline fn run(
+            row: [*]const u8,
+            xq0_: [*]const u8,
+            xq1_: [*]const u8,
+            nb_: usize,
+            buffered_: bool,
+            bias0_: []const f32,
+            bias1_: []const f32,
+        ) [2]f32 {
+            var a0: acc_t = @splat(0.0);
+            var a1: acc_t = @splat(0.0);
+            var c0: f32 = 0.0;
+            var c1: f32 = 0.0;
+            var b: usize = 0;
+            while (b < nb_) : (b += 1) {
+                const o = b * quant.Q4_0_BYTES;
+                const xp0 = xq0_ + b * quant.Q8_0_BYTES;
+                const xp1 = xq1_ + b * quant.Q8_0_BYTES;
+                if (b + 2 < nb_) @prefetch(row + o + 2 * quant.Q4_0_BYTES, .{ .locality = 2 });
+                const bias0_v = if (buffered_) bias0_[b] else q4BiasOne(xp0);
+                const bias1_v = if (buffered_) bias1_[b] else q4BiasOne(xp1);
+                a0 = q4Block(a0, row + o, xp0, bias0_v, &c0);
+                a1 = q4Block(a1, row + o, xp1, bias1_v, &c1);
+            }
+            return .{ @reduce(.Add, a0) - c0, @reduce(.Add, a1) - c1 };
+        }
+    };
+
+    var row: usize = 0;
+    while (row + 2 <= n_out) : (row += 2) {
+        const w0 = w + row * rbytes;
+        const w1 = w0 + rbytes;
+        // Interleave the two rows so the block loop stays shared: both rows see
+        // the same activation blocks, so the activation fetch is amortised twice.
+        var a00: acc_t = @splat(0.0);
+        var a01: acc_t = @splat(0.0);
+        var a10: acc_t = @splat(0.0);
+        var a11: acc_t = @splat(0.0);
+        var c00: f32 = 0.0;
+        var c01: f32 = 0.0;
+        var c10: f32 = 0.0;
+        var c11: f32 = 0.0;
+        var b: usize = 0;
+        while (b < nb) : (b += 1) {
+            const o = b * quant.Q4_0_BYTES;
+            const xp0 = xq0 + b * quant.Q8_0_BYTES;
+            const xp1 = xq1 + b * quant.Q8_0_BYTES;
+            if (b + 2 < nb) {
+                @prefetch(w0 + o + 2 * quant.Q4_0_BYTES, .{ .locality = 2 });
+                @prefetch(w1 + o + 2 * quant.Q4_0_BYTES, .{ .locality = 2 });
+            }
+            const bias0_v = if (buffered) bias0[b] else q4BiasOne(xp0);
+            const bias1_v = if (buffered) bias1[b] else q4BiasOne(xp1);
+            a00 = q4Block(a00, w0 + o, xp0, bias0_v, &c00);
+            a01 = q4Block(a01, w0 + o, xp1, bias1_v, &c01);
+            a10 = q4Block(a10, w1 + o, xp0, bias0_v, &c10);
+            a11 = q4Block(a11, w1 + o, xp1, bias1_v, &c11);
+        }
+        y0[row] = @reduce(.Add, a00) - c00;
+        y1[row] = @reduce(.Add, a01) - c01;
+        y0[row + 1] = @reduce(.Add, a10) - c10;
+        y1[row + 1] = @reduce(.Add, a11) - c11;
+    }
+    while (row < n_out) : (row += 1) {
+        const r = RowPair.run(w + row * rbytes, xq0, xq1, nb, buffered, &bias0, &bias1);
+        y0[row] = r[0];
+        y1[row] = r[1];
+    }
+}
+
+/// Q8_0 weights, two activations, one weight stream. Same contract as
+/// `gemvQ4_0Pair`: bit-identical per token to two `gemvQ8_0` calls.
+pub fn gemvQ8_0Pair(
+    w: [*]const u8,
+    xq0: [*]const u8,
+    xq1: [*]const u8,
+    y0: [*]f32,
+    y1: [*]f32,
+    n_out: usize,
+    k: usize,
+) void {
+    const nb = k / quant.BLOCK;
+    const rbytes = nb * quant.Q8_0_BYTES;
+    var row: usize = 0;
+    while (row + 2 <= n_out) : (row += 2) {
+        const w0 = w + row * rbytes;
+        const w1 = w0 + rbytes;
+        var a00: acc8_t = @splat(0.0);
+        var a01: acc8_t = @splat(0.0);
+        var a10: acc8_t = @splat(0.0);
+        var a11: acc8_t = @splat(0.0);
+        var b: usize = 0;
+        while (b < nb) : (b += 1) {
+            const o = b * quant.Q8_0_BYTES;
+            const xp0 = xq0 + o;
+            const xp1 = xq1 + o;
+            if (b + 2 < nb) {
+                @prefetch(w0 + o + 2 * quant.Q8_0_BYTES, .{ .locality = 2 });
+                @prefetch(w1 + o + 2 * quant.Q8_0_BYTES, .{ .locality = 2 });
+            }
+            a00 = q8Block(a00, w0 + o, xp0);
+            a01 = q8Block(a01, w0 + o, xp1);
+            a10 = q8Block(a10, w1 + o, xp0);
+            a11 = q8Block(a11, w1 + o, xp1);
+        }
+        y0[row] = @reduce(.Add, a00);
+        y1[row] = @reduce(.Add, a01);
+        y0[row + 1] = @reduce(.Add, a10);
+        y1[row + 1] = @reduce(.Add, a11);
+    }
+    while (row < n_out) : (row += 1) {
+        const wrow = w + row * rbytes;
+        var a0: acc8_t = @splat(0.0);
+        var a1: acc8_t = @splat(0.0);
+        var b: usize = 0;
+        while (b < nb) : (b += 1) {
+            const o = b * quant.Q8_0_BYTES;
+            a0 = q8Block(a0, wrow + o, xq0 + o);
+            a1 = q8Block(a1, wrow + o, xq1 + o);
+        }
+        y0[row] = @reduce(.Add, a0);
+        y1[row] = @reduce(.Add, a1);
+    }
+}
+
+test "paired q4_0 gemv is bit-identical to two single calls" {
+    // 3 rows exercises the odd tail; 5 blocks keeps nb <= bias buffer.
+    const n_out = 3;
+    const k = 5 * quant.BLOCK;
+    var rng = std.Random.DefaultPrng.init(11);
+    var w: [n_out * k]f32 = undefined;
+    var x0: [k]f32 = undefined;
+    var x1: [k]f32 = undefined;
+    for (&w) |*v| v.* = rng.random().float(f32) * 2.0 - 1.0;
+    for (&x0) |*v| v.* = rng.random().float(f32) * 2.0 - 1.0;
+    for (&x1) |*v| v.* = rng.random().float(f32) * 2.0 - 1.0;
+
+    var wq: [n_out * 5 * quant.Q4_0_BYTES]u8 = undefined;
+    var xq0: [5 * quant.Q8_0_BYTES]u8 = undefined;
+    var xq1: [5 * quant.Q8_0_BYTES]u8 = undefined;
+    for (0..n_out) |r| quant.quantizeQ4_0(w[r * k ..][0..k], wq[r * 5 * quant.Q4_0_BYTES ..].ptr, k);
+    quant.quantizeQ8_0(&x0, &xq0, k);
+    quant.quantizeQ8_0(&x1, &xq1, k);
+
+    var single0: [n_out]f32 = undefined;
+    var single1: [n_out]f32 = undefined;
+    gemvQ4_0(&wq, &xq0, &single0, n_out, k);
+    gemvQ4_0(&wq, &xq1, &single1, n_out, k);
+
+    var pair0: [n_out]f32 = undefined;
+    var pair1: [n_out]f32 = undefined;
+    gemvQ4_0Pair(&wq, &xq0, &xq1, &pair0, &pair1, n_out, k);
+
+    for (0..n_out) |r| {
+        // Exact equality: the pair kernel must not introduce a different
+        // summation order, only a different load pattern.
+        try std.testing.expectEqual(single0[r], pair0[r]);
+        try std.testing.expectEqual(single1[r], pair1[r]);
+    }
+}
+
+test "paired q8_0 gemv is bit-identical to two single calls" {
+    const n_out = 3;
+    const k = 4 * quant.BLOCK;
+    var rng = std.Random.DefaultPrng.init(13);
+    var w: [n_out * k]f32 = undefined;
+    var x0: [k]f32 = undefined;
+    var x1: [k]f32 = undefined;
+    for (&w) |*v| v.* = rng.random().float(f32) * 2.0 - 1.0;
+    for (&x0) |*v| v.* = rng.random().float(f32) * 2.0 - 1.0;
+    for (&x1) |*v| v.* = rng.random().float(f32) * 2.0 - 1.0;
+
+    var wq: [n_out * 4 * quant.Q8_0_BYTES]u8 = undefined;
+    var xq0: [4 * quant.Q8_0_BYTES]u8 = undefined;
+    var xq1: [4 * quant.Q8_0_BYTES]u8 = undefined;
+    for (0..n_out) |r| quant.quantizeQ8_0(w[r * k ..][0..k], wq[r * 4 * quant.Q8_0_BYTES ..].ptr, k);
+    quant.quantizeQ8_0(&x0, &xq0, k);
+    quant.quantizeQ8_0(&x1, &xq1, k);
+
+    var single0: [n_out]f32 = undefined;
+    var single1: [n_out]f32 = undefined;
+    gemvQ8_0(&wq, &xq0, &single0, n_out, k);
+    gemvQ8_0(&wq, &xq1, &single1, n_out, k);
+
+    var pair0: [n_out]f32 = undefined;
+    var pair1: [n_out]f32 = undefined;
+    gemvQ8_0Pair(&wq, &xq0, &xq1, &pair0, &pair1, n_out, k);
+
+    for (0..n_out) |r| {
+        try std.testing.expectEqual(single0[r], pair0[r]);
+        try std.testing.expectEqual(single1[r], pair1[r]);
+    }
+}

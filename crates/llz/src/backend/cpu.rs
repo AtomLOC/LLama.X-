@@ -259,6 +259,12 @@ const CHUNKS_PER_THREAD: usize = 4;
 /// `LLZ_SPIN` overrides it for a different core count.
 const DEFAULT_SPIN: u32 = 100;
 
+/// Read `LLZ_SPIN` once per pool. A malformed value falls back to the default
+/// rather than failing a model run over a tuning knob.
+fn spin_budget_from_env() -> u32 {
+    std::env::var("LLZ_SPIN").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_SPIN)
+}
+
 struct Inner {
     n: usize,
     gen: AtomicUsize,
@@ -267,6 +273,10 @@ struct Inner {
     tasks: AtomicPtr<Task>,
     len: AtomicUsize,
     stop: AtomicBool,
+    /// Spin budget for *every* thread in a round, caller included. It is parsed
+    /// once here rather than per thread so the caller and the workers cannot
+    /// disagree about it.
+    spin_budget: u32,
 }
 
 /// Persistent worker pool with a spin-wait publication barrier.
@@ -292,6 +302,7 @@ impl Pool {
             tasks: AtomicPtr::new(std::ptr::null_mut()),
             len: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
+            spin_budget: spin_budget_from_env(),
         });
         let mut handles = Vec::with_capacity(n);
         for _ in 0..n {
@@ -327,7 +338,7 @@ impl Pool {
         }
         let mut spins = 0u32;
         while inner.done.load(Ordering::Acquire) < inner.n {
-            if spins < 20_000 {
+            if spins < inner.spin_budget {
                 std::hint::spin_loop();
                 spins += 1;
             } else {
@@ -350,14 +361,14 @@ fn work(inner: &Inner, tasks: &[Task]) {
 
 fn worker(inner: &Arc<Inner>) {
     // How many `spin_loop` hints to burn before falling back to `yield_now`.
-    // Both are tunable because the right value depends on how much of a dispatch
-    // is serial: the more workers, the longer the last one waits, and a spin
-    // that long is CPU spent on nothing. Measured with `tools/bench_matrix.py
+    // Tunable because the right value depends on how much of a dispatch is
+    // serial: the more workers, the longer the last one waits, and a spin that
+    // long is CPU spent on nothing. Measured with `tools/bench_matrix.py
     // --metric cpu`, which reports CPU-seconds for a fixed amount of work.
-    let spin_budget: u32 = std::env::var("LLZ_SPIN")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_SPIN);
+    // The same budget is used by the caller in `run_tasks`, which spins on the
+    // same condition; a knob that only covers half the threads in a round reads
+    // as tuned while the caller still burns the old default.
+    let spin_budget = inner.spin_budget;
     let mut seen = 0usize;
     let mut idle = 0u32;
     loop {
