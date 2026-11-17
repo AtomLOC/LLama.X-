@@ -233,7 +233,7 @@ pub struct OpenCl {
     program: *mut c_void,
     k_gemv_f32: *mut c_void,
     k_gemv_q4_0: *mut c_void,
-    cache: HashMap<(usize, usize), (*mut c_void, usize)>,
+    cache: HashMap<(usize, usize, u64), (*mut c_void, usize)>,
     pub compiled: bool,
     build_log: String,
 }
@@ -411,7 +411,25 @@ impl OpenCl {
         b
     }
 
-    fn weight_buffer(&mut self, key: (usize, usize), ptr: *mut c_void, bytes: usize) -> *mut c_void {
+    /// Upload weights, reusing a device buffer when the same host weights are seen
+    /// again (the benchmark calls the same GEMV many times).
+    ///
+    /// The key is the host address, its length **and a content fingerprint**. The
+    /// address alone is not enough: a caller that frees a weight tensor and
+    /// allocates another of the same size can be handed the same address by the
+    /// allocator, and a cache keyed on address alone would then serve the old
+    /// weights while reporting nothing wrong - a silent wrong answer, not an error.
+    /// The fingerprint is sampled rather than complete, so it cannot make a stale
+    /// hit impossible; it turns the realistic case (different content, same size)
+    /// into a miss for a few microseconds of scanning.
+    fn weight_buffer(
+        &mut self,
+        ptr: *mut c_void,
+        bytes: usize,
+        content: &[u8],
+    ) -> *mut c_void {
+        debug_assert_eq!(content.len(), bytes);
+        let key = (ptr as usize, bytes, fingerprint(content));
         if let Some((b, stored)) = self.cache.get(&key) {
             if *stored == bytes {
                 return *b;
@@ -430,7 +448,10 @@ impl OpenCl {
         let n_out = y.len();
         let k = x.len();
         assert_eq!(w.len(), n_out * k);
-        let wb = self.weight_buffer((w.as_ptr() as usize, n_out * k), w.as_ptr() as *mut c_void, w.len() * 4);
+        let wbytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(w.as_ptr() as *const u8, std::mem::size_of_val(w))
+        };
+        let wb = self.weight_buffer(w.as_ptr() as *mut c_void, wbytes.len(), wbytes);
         let xb = self.buffer(x.as_ptr() as *mut c_void, x.len() * 4, CL_MEM_READ_ONLY);
         let mut err = 0i32;
         let yb = unsafe { (self.f.clCreateBuffer)(self.context, CL_MEM_WRITE_ONLY, n_out * 4, std::ptr::null_mut(), &mut err) };
@@ -477,7 +498,7 @@ impl OpenCl {
     pub fn gemv_q4_0(&mut self, w: &[u8], xq: &[u8], y: &mut [f32], nb: usize) {
         assert!(self.compiled, "OpenCL program not built");
         let n_out = y.len();
-        let wb = self.weight_buffer((w.as_ptr() as usize, w.len()), w.as_ptr() as *mut c_void, w.len());
+        let wb = self.weight_buffer(w.as_ptr() as *mut c_void, w.len(), w);
         let xb = self.buffer(xq.as_ptr() as *mut c_void, xq.len(), CL_MEM_READ_ONLY);
         let mut err = 0i32;
         let yb = unsafe { (self.f.clCreateBuffer)(self.context, CL_MEM_WRITE_ONLY, n_out * 4, std::ptr::null_mut(), &mut err) };
@@ -519,6 +540,35 @@ impl OpenCl {
             (self.f.clReleaseMemObject)(yb);
         }
     }
+}
+
+/// Sampled content hash: length, the first and last 4 KiB, and eight chunks at
+/// even strides. Enough to tell two different weight tensors apart, cheap enough
+/// to run on every GEMV (8 KiB of a 36 MiB tensor).
+pub fn fingerprint(bytes: &[u8]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    let eat = |h: &mut u64, chunk: &[u8]| {
+        for &b in chunk {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(FNV_PRIME);
+        }
+    };
+    let len = bytes.len() as u64;
+    eat(&mut h, &len.to_le_bytes());
+    let head = bytes.len().min(4096);
+    eat(&mut h, &bytes[..head]);
+    if bytes.len() > head {
+        let tail = &bytes[bytes.len().saturating_sub(4096)..];
+        eat(&mut h, tail);
+        let step = (bytes.len() / 8).max(1);
+        for i in 0..8 {
+            let at = (i * step).min(bytes.len().saturating_sub(64));
+            eat(&mut h, &bytes[at..(at + 64).min(bytes.len())]);
+        }
+    }
+    h
 }
 
 impl Drop for OpenCl {

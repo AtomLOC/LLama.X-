@@ -644,3 +644,25 @@ fn fused_pair_round_is_bit_identical_per_token() {
         }
     }
 }
+
+#[test]
+fn opencl_weight_fingerprint_separates_different_content() {
+    // The iGPU path caches uploaded weights by host address so a benchmark does
+    // not re-upload 36 MiB per call. Address is not identity: a freed tensor and
+    // its replacement can land on the same address, and without a content check
+    // the cache would serve the old weights silently. This pins the check that
+    // makes that case a miss.
+    use crate::backend::opencl::fingerprint;
+    let a = vec![7u8; 20_000];
+    let mut b = a.clone();
+    assert_eq!(fingerprint(&a), fingerprint(&a), "same bytes must hash the same");
+    // A change in the middle, past the head and before the sampled tail.
+    b[10_000] ^= 0xff;
+    assert_ne!(fingerprint(&a), fingerprint(&b), "middle change must be seen");
+    // A change at the very end.
+    let mut c = a.clone();
+    *c.last_mut().unwrap() ^= 0x01;
+    assert_ne!(fingerprint(&a), fingerprint(&c), "tail change must be seen");
+    // Different lengths with identical prefixes must not collide.
+    assert_ne!(fingerprint(&a), fingerprint(&a[..a.len() - 1]));
+}
