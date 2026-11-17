@@ -1,6 +1,6 @@
 # CONTEXT
 
-_Updated: 2026-11-17 05:50 · commits 8aa799a…cff8a66 · turn 8 (argon)_
+_Updated: 2026-11-17 06:20 · commits 8aa799a…137f7b5 · turn 8 (argon)_
 
 ## State — what is true right now
 
@@ -181,17 +181,33 @@ Noise notes that future measurement must respect:
 
 ## Next best action
 
-1. **Wire the paired kernels into prefill** (primitive is done and bit-exact, `cff8a66`). Needs a
-   `dispatch_pair` in `cpu.rs` (two activation buffers, one weight stream, same row splitting),
-   then a chunk-2 prefill path in `model.rs`: per layer, attn_norm/qkv/rope/kv_write for both
-   positions, attention per position (t may only attend to <= t), then attn_out, ffn_norm and the
-   three FFN GEMVs batched. Acceptance: `bench_matrix.py --args "--prompt-tokens 512" --exe-b`
-   versus the current build, and **token-for-token identical logits** against the single-token path.
-2. Re-run the clean baseline now that the leftover headless browser is gone
-   (`--threads 1,2,4,6 --rounds 5`, ctx=1 and 512).
-3. Then softmax-exp vectorisation or the qkv dispatch fusion, whichever a re-profile puts on top.
+1. **Settle whether paired GEMV is worth wiring in** — it is built, linked and bit-exact (`137f7b5`) but
+   unmeasured. Needs a quiet box, `bench-kernels --threads 1` twice, looking at the two `zig pair` rows
+   against `zig kernels, 1 thread` (the alternating measurement is already in place). If pair per token
+   is not clearly better, the MLP hypothesis gets tested by keeping four **rows** in flight with two
+   tokens (8 accumulators) instead of two rows.
+2. Only then the chunk-2 prefill path in `model.rs` (per layer: norms, qkv pair, rope, kv write,
+   attention per position with a causal bound, attn_out pair, FFN pair). Acceptance: token-for-token
+   identical logits against the single-token path, plus prefill tok/s at `--prompt-tokens 512`.
+3. Cheap wins that do not need a quiet box: softmax-exp vectorisation, qkv dispatch fusion.
+4. Re-run the clean baseline (`--threads 1,2,4,6 --rounds 5`, ctx=1 and 512) when the box is idle.
 
 ## Log — append only, newest first
+
+### 2026-11-17 06:20 — pair kernel through the pool; a measurement bias found and fixed
+- Changed: `kernels/src/{gemv,root}.zig` (pair ABI + a frame-size fix), `crates/llz/src/backend/cpu.rs`
+  (`Task` second x/y, kinds 10/11, `gemv_pair`, `dispatch_pair`), `crates/llz/src/bench.rs`
+  (alternating `best_of_pair`, pair rows), `tools/bench_matrix.py` (`--exe-b`).
+- Ran: `zig build test` green; `build.sh` exit 0, ABI CHECK OK, 18 tests, clippy 0. Microbench at
+  16384x4096 read single 2.34 vs pair 2.07 ms/token sequentially, then 3.75x apart on a loaded run —
+  both unusable. No number is claimed for the pair.
+- Committed: `cff8a66`, `137f7b5`.
+- Learned: (1) A >4 KB stack frame in a Zig kernel makes it emit `___chkstk_ms`, which the MSVC CRT does
+  not export; the Rust link then reports the *kernel symbol* as unresolved, pointing at the wrong place.
+  (2) A microbench that runs variant A to completion then variant B measures the cold pass, not the code:
+  it made the pair look 3.75x faster than the 2x ceiling. Alternating fixed it. (3) When a box cannot
+  resolve an effect, the correct output is "unresolved", not the number closest to the hypothesis.
+- Next: settle the pair on a quiet box before touching `model.rs`.
 
 ### 2026-11-17 05:50 — paired GEMV kernels, honest spin result, browser cleanup
 - Changed: `kernels/src/gemv.zig` (`gemvQ4_0Pair`, `gemvQ8_0Pair` + 2 bit-exact tests),
