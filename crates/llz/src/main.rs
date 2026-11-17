@@ -677,6 +677,9 @@ fn cmd_bench(args: &[String]) -> i32 {
         "decode     {:.2} tok/s ({:.1} ms over {} tokens)",
         r.decode_tps, r.decode_ms, r.tokens
     );
+    if let Some(profile) = &r.profile {
+        print!("{profile}");
+    }
     0
 }
 

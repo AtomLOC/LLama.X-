@@ -185,6 +185,8 @@ pub struct ModelBench {
     pub quant: String,
     pub params: u64,
     pub threads: usize,
+    /// Phase breakdown, present only when `LLZ_PROFILE=1`.
+    pub profile: Option<String>,
 }
 
 /// The load error is returned, not panicked: a corrupt model is an ordinary
@@ -213,6 +215,7 @@ pub fn model_bench(
     let prompt: Vec<u32> = vec![runner.model.cfg.bos];
     let gp = GenParams { max_tokens: n_predict, temp: 0.0, top_k: 1, top_p: 1.0, repeat_penalty: 1.0, seed: 7 };
     let (_, stats) = runner.generate(&prompt, &gp, |_| {});
+    let profile = runner.profile_report();
     Ok(ModelBench {
         prefill_tps: stats.prefill_tps(),
         decode_tps: stats.decode_tps(),
@@ -222,5 +225,6 @@ pub fn model_bench(
         quant,
         params,
         threads: runner.threads(),
+        profile,
     })
 }

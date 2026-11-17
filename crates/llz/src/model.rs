@@ -466,6 +466,81 @@ pub struct Runner {
     kv_stride: usize,
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
+    /// Per-phase timings, collected only when `LLZ_PROFILE=1`.
+    prof: Option<PhaseProfile>,
+}
+
+/// Phases of one transformer step, in the order `forward` runs them.
+const PROF_N: usize = 9;
+const PROF_NAMES: [&str; PROF_N] = [
+    "embed",
+    "attn_norm",
+    "qkv_gemv",
+    "rope",
+    "kv_write",
+    "attn",
+    "attn_out",
+    "ffn",
+    "logits",
+];
+
+/// Where a decode step actually goes, per phase, across all layers.
+///
+/// Enabled with `LLZ_PROFILE=1`. Timers are read once per phase per layer, which
+/// is a few microseconds of a multi-millisecond step: precise enough to find the
+/// dominant cost, not meant for quoting a total.
+#[derive(Default, Clone, Copy)]
+pub struct PhaseProfile {
+    ns: [u64; PROF_N],
+    steps: u64,
+}
+
+impl PhaseProfile {
+    pub fn report(&self) -> String {
+        let total: u64 = self.ns.iter().sum();
+        let mut out = format!(
+            "profile    {} step(s), {:.3} ms attributed ({:.1} us/step)\n",
+            self.steps,
+            total as f64 / 1e6,
+            total as f64 / 1e3 / self.steps.max(1) as f64
+        );
+        let mut order: Vec<usize> = (0..PROF_N).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(self.ns[i]));
+        for i in order {
+            let ms = self.ns[i] as f64 / 1e6;
+            let pct = if total == 0 { 0.0 } else { self.ns[i] as f64 / total as f64 * 100.0 };
+            out.push_str(&format!(
+                "           {:<10} {:>9.3} ms {:>6.1}%  {:.2} us/step\n",
+                PROF_NAMES[i],
+                ms,
+                pct,
+                ms * 1000.0 / self.steps.max(1) as f64
+            ));
+        }
+        out
+    }
+}
+
+/// Accumulates phase durations. When profiling is off every `mark` is a
+/// predictable branch, so the cost of having the instrument in the binary is a
+/// bool check per phase.
+struct Ticker {
+    on: bool,
+    t: Instant,
+    ns: [u64; PROF_N],
+}
+
+impl Ticker {
+    fn new(on: bool) -> Self {
+        Ticker { on, t: Instant::now(), ns: [0; PROF_N] }
+    }
+    fn mark(&mut self, phase: usize) {
+        if self.on {
+            let now = Instant::now();
+            self.ns[phase] += now.duration_since(self.t).as_nanos() as u64;
+            self.t = now;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -544,7 +619,17 @@ impl Runner {
             kv_stride,
             rope_cos,
             rope_sin,
+            prof: if std::env::var("LLZ_PROFILE").as_deref() == Ok("1") {
+                Some(PhaseProfile::default())
+            } else {
+                None
+            },
         }
+    }
+
+    /// The phase breakdown, when `LLZ_PROFILE=1` asked for one.
+    pub fn profile_report(&self) -> Option<String> {
+        self.prof.map(|p| p.report())
     }
 
     /// Packed cache bytes against the f32 cache they replace. `None` when the
@@ -633,6 +718,8 @@ impl Runner {
         assert!(pos < self.n_ctx, "context of {} tokens exhausted", self.n_ctx);
 
         self.embed(token);
+        let mut tick = Ticker::new(self.prof.is_some());
+        tick.mark(0); // embed
 
         let scale = 1.0 / (hd as f32).sqrt();
         // Plan flags decide whether q/k/v and gate/up share one activation
@@ -654,6 +741,7 @@ impl Runner {
                 let kw = get(&p("attn_k.weight"));
                 let vw = get(&p("attn_v.weight"));
                 cpu.rmsnorm(&s.x, &get(&p("attn_norm.weight")).row_f32(0), &mut s.xn, eps);
+                tick.mark(1); // attn_norm
                 if fused_qkv && cpu.is_quantized(qw) && cpu.is_quantized(kw) && cpu.is_quantized(vw) {
                     cpu.quantize_act(&s.xn, &mut s.q8);
                     cpu.gemv_prepared(qw, &s.q8, &mut s.q);
@@ -666,6 +754,7 @@ impl Runner {
                 }
                 let half = hd / 2;
                 let r0 = pos * half;
+                tick.mark(2); // qkv_gemv
                 cpu.rope_apply(
                     &mut s.q,
                     &mut s.k,
@@ -675,6 +764,7 @@ impl Runner {
                     &self.rope_cos[r0..r0 + half],
                     &self.rope_sin[r0..r0 + half],
                 );
+                tick.mark(3); // rope
 
                 if self.kv_iquf {
                     self.kvq_k[l].write(pos, &s.k[..n_kv * hd]);
@@ -686,6 +776,7 @@ impl Runner {
                     kc[off..off + n_kv * hd].copy_from_slice(&s.k[..n_kv * hd]);
                     vc[off..off + n_kv * hd].copy_from_slice(&s.v[..n_kv * hd]);
                 }
+                tick.mark(4); // kv_write
 
                 let n_ctx_now = pos + 1;
                 for h in 0..n_head {
@@ -722,8 +813,10 @@ impl Runner {
                         );
                     }
                 }
+                tick.mark(5); // attn
                 cpu.gemv(get(&p("attn_output.weight")), &s.attn, &mut s.proj, &mut s.q8);
                 cpu.add_inplace(&mut s.x, &s.proj);
+                tick.mark(6); // attn_out
 
                 let gw = get(&p("ffn_gate.weight"));
                 let uw = get(&p("ffn_up.weight"));
@@ -739,6 +832,7 @@ impl Runner {
                 cpu.silu_mul(&mut s.gate, &s.up, &mut s.ff);
                 cpu.gemv(get(&p("ffn_down.weight")), &s.ff, &mut s.proj, &mut s.q8);
                 cpu.add_inplace(&mut s.x, &s.proj);
+                tick.mark(7); // ffn
             }
             cpu.rmsnorm(&s.x, &get("output_norm.weight").row_f32(0), &mut s.xn, eps);
             if want_logits {
@@ -749,6 +843,13 @@ impl Runner {
                 };
                 cpu.gemv(out, &s.xn, &mut s.logits, &mut s.q8);
             }
+        }
+        tick.mark(8); // logits
+        if let Some(p) = self.prof.as_mut() {
+            for i in 0..PROF_N {
+                p.ns[i] += tick.ns[i];
+            }
+            p.steps += 1;
         }
         self.pos += 1;
         let _ = n_embd;
