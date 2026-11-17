@@ -638,6 +638,83 @@ impl Cpu {
         }
     }
 
+    /// Several matrices against one already-quantized activation, published as a
+    /// **single** pool round.
+    ///
+    /// q/k/v share the same normed hidden state, and so do the SwiGLU gate and up
+    /// projections. Called one at a time, each matrix pays its own barrier and
+    /// leaves the pool idle while the caller sets up the next, which is why the
+    /// qkv stage measured 13.5 GB/s against the ~19 GB/s ceiling while the FFN -
+    /// same kernel, more bytes per call - sat at the ceiling. Fusing changes no
+    /// arithmetic: the rows-to-threads mapping is the same, just decided for all
+    /// the matrices at once.
+    ///
+    /// Only block-quantized tensors can share a round; anything else is served by
+    /// one `gemv_prepared` per matrix, so callers never have to ask.
+    pub fn gemv_multi_prepared(&self, ws: &[&Tensor], xq: &[u8], ys: &mut [&mut [f32]]) {
+        assert_eq!(ws.len(), ys.len(), "gemv_multi_prepared: one output per matrix");
+        let kinds: Option<Vec<KKind>> = ws
+            .iter()
+            .map(|w| match &w.w {
+                Weight::Q4_0(_) => Some(KKind::Q4_0),
+                Weight::Q8_0(_) => Some(KKind::Q8_0),
+                // Matched on the variant, not on `dtype()`: a QUF tensor reports
+                // its *base* dtype, so a dtype check sent QUF rows down this path
+                // and then `raw()` returned None - a panic on every `.quf` model.
+                _ => None,
+            })
+            .collect();
+        let Some(kinds) = kinds else {
+            for (w, y) in ws.iter().zip(ys.iter_mut()) {
+                self.gemv_prepared(w, xq, y);
+            }
+            return;
+        };
+        let k = ws[0].cols;
+        for (w, y) in ws.iter().zip(ys.iter()) {
+            assert_eq!(w.cols, k, "gemv_multi_prepared needs a shared activation width");
+            assert!(y.len() >= w.rows, "gemv_multi_prepared output rows");
+        }
+        let total_rows: usize = ws.iter().map(|w| w.rows).sum();
+        let work = total_rows.saturating_mul(k);
+        let want = if work < self.par_threshold { 1 } else { self.threads };
+        let budget = (want * self.chunks_per_thread).clamp(1, MAX_TASKS);
+        let mut tasks =
+            [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0 };
+                MAX_TASKS];
+        let mut count = 0usize;
+        for (i, (w, y)) in ws.iter().zip(ys.iter_mut()).enumerate() {
+            let kind = kinds[i];
+            let rb = kind.block_bytes(k);
+            // Proportional to this matrix's share of the rows, at least one chunk,
+            // so a small matrix never queues entirely behind a large one.
+            let share = budget * w.rows / total_rows.max(1);
+            let chunks = share.max(1).min(w.rows).min(MAX_TASKS - count);
+            let raw = w.w.raw().expect("raw blocks");
+            for c in 0..chunks {
+                let row0 = w.rows * c / chunks;
+                let row1 = w.rows * (c + 1) / chunks;
+                if row1 <= row0 {
+                    continue;
+                }
+                tasks[count] = Task {
+                    kind: kind.id(),
+                    w: (raw.as_ptr() as usize) + row0 * rb,
+                    w2: 0,
+                    x: xq.as_ptr() as usize,
+                    y: (y.as_mut_ptr() as usize) + row0 * 4,
+                    rows: row1 - row0,
+                    k,
+                    aux: 0,
+                    x2: 0,
+                    y2: 0,
+                };
+                count += 1;
+            }
+        }
+        self.dispatch_tasks(&tasks[..count]);
+    }
+
     /// GEMV against activations already quantized by `quantize_act`.
     pub fn gemv_prepared(&self, w: &Tensor, xq: &[u8], y: &mut [f32]) {
         match &w.w {
@@ -683,9 +760,11 @@ impl Cpu {
         assert_eq!(xb.len(), w.cols, "gemv_pair input width (b)");
         assert!(ya.len() >= w.rows, "gemv_pair output rows (a)");
         assert!(yb.len() >= w.rows, "gemv_pair output rows (b)");
-        let kind = match w.w.dtype() {
-            DType::Q4_0 => Some(KKind::Q4_0),
-            DType::Q8_0 => Some(KKind::Q8_0),
+        let kind = match &w.w {
+            Weight::Q4_0(_) => Some(KKind::Q4_0),
+            Weight::Q8_0(_) => Some(KKind::Q8_0),
+            // Variant, not dtype: QUF reports its base dtype but has no single
+            // block stream to pair over, and `raw()` would return None.
             _ => None,
         };
         let Some(kind) = kind else {

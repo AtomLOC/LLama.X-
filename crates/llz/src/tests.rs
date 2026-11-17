@@ -473,3 +473,124 @@ fn quf_pair_refines_its_base_and_base_only_matches_it() {
         assert!((yb[r] - y4[r]).abs() < 1e-4, "base-only path diverged on row {r}");
     }
 }
+
+#[test]
+fn fused_multi_gemv_is_bit_identical_to_separate_calls() {
+    // q/k/v share one activation, so the fused dispatch decides the row split
+    // for all three matrices at once. That changes which thread walks which row,
+    // which must not change a single bit: the per-row dot order is untouched.
+    use crate::backend::cpu::{quantize_q4_0, quantize_q8_0, Cpu};
+    use crate::tensor::{Tensor, Weight};
+    let cols = 96; // three blocks
+    let rows = [5usize, 3, 7];
+    let mut seed = 0x5eed_1234u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / 128.0 - 1.0
+    };
+    let x: Vec<f32> = (0..cols).map(|_| next()).collect();
+    // One Q4_0, one Q8_0, one Q4_0: the fused round has to handle a mix.
+    let mut mk = |r: usize, q8: bool| -> Tensor {
+        let w: Vec<f32> = (0..r * cols).map(|_| next()).collect();
+        let w = if q8 { Weight::Q8_0(quantize_q8_0(&w)) } else { Weight::Q4_0(quantize_q4_0(&w)) };
+        Tensor { name: format!("t{r}"), rows: r, cols, w }
+    };
+    let ts = [mk(rows[0], false), mk(rows[1], true), mk(rows[2], false)];
+
+    for threads in [1usize, 3] {
+        let cpu = Cpu::new(threads);
+        let mut xq = vec![0u8; cols / 32 * 34];
+        cpu.quantize_act(&x, &mut xq);
+
+        let mut sep: Vec<Vec<f32>> = rows.iter().map(|r| vec![0.0f32; *r]).collect();
+        for (t, y) in ts.iter().zip(sep.iter_mut()) {
+            cpu.gemv_prepared(t, &xq, y);
+        }
+        let mut fused: Vec<Vec<f32>> = rows.iter().map(|r| vec![0.0f32; *r]).collect();
+        let mut outs: Vec<&mut [f32]> = fused.iter_mut().map(|v| v.as_mut_slice()).collect();
+        let refs: Vec<&Tensor> = ts.iter().collect();
+        cpu.gemv_multi_prepared(&refs, &xq, &mut outs);
+
+        for (m, (a, b)) in sep.iter().zip(fused.iter()).enumerate() {
+            for r in 0..a.len() {
+                assert_eq!(
+                    a[r], b[r],
+                    "matrix {m} row {r} at {threads} thread(s): fused result is not bit-identical"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn quf_tensors_fall_back_instead_of_panicking() {
+    // A `.quf` tensor reports its *base* format from `dtype()`, so probing the
+    // dtype in the paired/fused GEMV entry points sent it down a path that only
+    // understands a single raw block stream. Running a `.quf` model panicked with
+    // `raw blocks` while every unit test stayed green, so this test goes through
+    // both new entry points with a QUF tensor on purpose.
+    use crate::backend::cpu::{quantize_q4_0, quf_encode, Cpu};
+    use crate::tensor::Quf;
+    use crate::tensor::{Tensor, Weight};
+
+    let (rows, cols) = (6usize, 64usize);
+    let mut seed = 0xabcdef01u64;
+    let mut rnd = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / 256.0 - 1.0
+    };
+    let w: Vec<f32> = (0..rows * cols).map(|_| rnd()).collect();
+    let x: Vec<f32> = (0..cols).map(|_| rnd()).collect();
+    let x2: Vec<f32> = (0..cols).map(|_| rnd()).collect();
+    let (base, res) = quf_encode(&w, Quf::Q12R);
+    let t = Tensor {
+        name: "quf".into(),
+        rows,
+        cols,
+        w: Weight::Quf {
+            scheme: Quf::Q12R,
+            base: Box::new(Weight::Q4_0(base)),
+            res: Box::new(Weight::Q8_0(res)),
+        },
+    };
+
+    let cpu = Cpu::new(2);
+    let mut scratch = vec![0u8; cols / 32 * 34];
+    let mut scratch2 = vec![0u8; cols / 32 * 34];
+
+    // paired entry point: two single calls, bit for bit
+    let (mut a, mut b) = (vec![0.0f32; rows], vec![0.0f32; rows]);
+    let (mut pa, mut pb) = (vec![0.0f32; rows], vec![0.0f32; rows]);
+    cpu.gemv(&t, &x, &mut a, &mut scratch);
+    cpu.gemv(&t, &x2, &mut b, &mut scratch2);
+    cpu.gemv_pair(&t, &x, &x2, &mut pa, &mut pb, &mut scratch, &mut scratch2);
+    assert_eq!(a, pa, "gemv_pair must fall back to the single path for QUF");
+    assert_eq!(b, pb, "gemv_pair must fall back to the single path for QUF");
+
+    // fused entry point: one prepared call, bit for bit
+    let mut xq = vec![0u8; cols / 32 * 34];
+    cpu.quantize_act(&x, &mut xq);
+    let mut one = vec![0.0f32; rows];
+    cpu.gemv_prepared(&t, &xq, &mut one);
+    let mut fused = vec![0.0f32; rows];
+    {
+        let mut outs: Vec<&mut [f32]> = vec![fused.as_mut_slice()];
+        cpu.gemv_multi_prepared(&[&t], &xq, &mut outs);
+    }
+    assert_eq!(one, fused, "gemv_multi_prepared must fall back for QUF");
+
+    // and a plain Q4_0 tensor still takes the fused path with equal results
+    let t4 = Tensor { name: "q4".into(), rows, cols, w: Weight::Q4_0(quantize_q4_0(&w)) };
+    let mut one4 = vec![0.0f32; rows];
+    cpu.gemv_prepared(&t4, &xq, &mut one4);
+    let mut fused4 = vec![0.0f32; rows];
+    {
+        let mut outs: Vec<&mut [f32]> = vec![fused4.as_mut_slice()];
+        cpu.gemv_multi_prepared(&[&t4], &xq, &mut outs);
+    }
+    assert_eq!(one4, fused4, "fused path changed a Q4_0 result");
+}

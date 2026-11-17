@@ -744,9 +744,11 @@ impl Runner {
                 tick.mark(1); // attn_norm
                 if fused_qkv && cpu.is_quantized(qw) && cpu.is_quantized(kw) && cpu.is_quantized(vw) {
                     cpu.quantize_act(&s.xn, &mut s.q8);
-                    cpu.gemv_prepared(qw, &s.q8, &mut s.q);
-                    cpu.gemv_prepared(kw, &s.q8, &mut s.k);
-                    cpu.gemv_prepared(vw, &s.q8, &mut s.v);
+                    // One pool round for all three, not three rounds: q/k/v read
+                    // the same activation, so the rows-to-threads mapping can be
+                    // decided for them together.
+                    let mut outs: [&mut [f32]; 3] = [&mut s.q, &mut s.k, &mut s.v];
+                    cpu.gemv_multi_prepared(&[qw, kw, vw], &s.q8, &mut outs);
                 } else {
                     cpu.gemv(qw, &s.xn, &mut s.q, &mut s.q8);
                     cpu.gemv(kw, &s.xn, &mut s.k, &mut s.q8);
@@ -823,8 +825,8 @@ impl Runner {
                 cpu.rmsnorm(&s.x, &get(&p("ffn_norm.weight")).row_f32(0), &mut s.xn, eps);
                 if fused_swiglu && cpu.is_quantized(gw) && cpu.is_quantized(uw) {
                     cpu.quantize_act(&s.xn, &mut s.q8);
-                    cpu.gemv_prepared(gw, &s.q8, &mut s.gate);
-                    cpu.gemv_prepared(uw, &s.q8, &mut s.up);
+                    let mut outs: [&mut [f32]; 2] = [&mut s.gate, &mut s.up];
+                    cpu.gemv_multi_prepared(&[gw, uw], &s.q8, &mut outs);
                 } else {
                     cpu.gemv(gw, &s.xn, &mut s.gate, &mut s.q8);
                     cpu.gemv(uw, &s.xn, &mut s.up, &mut s.q8);
