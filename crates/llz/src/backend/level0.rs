@@ -145,6 +145,14 @@ impl Default for ZeDeviceProperties {
 
 const ZE_DEVICE_PROPERTY_FLAG_INTEGRATED: u32 = 1 << 0;
 
+/// Driver-reported counts are trusted one level less than the driver itself:
+/// `zeDriverGet`/`zeDeviceGet` hand back a number the caller must allocate for,
+/// and a broken or hostile loader can name anything. 64 drivers and 1024
+/// devices per driver are far past real hardware; a count past the clamp is
+/// treated as a lie about the part that matters and the discovery stops.
+const MAX_DRIVERS: u32 = 64;
+const MAX_DEVICES_PER_DRIVER: u32 = 1024;
+
 pub struct LevelZero {
     devices: Vec<L0Device>,
     pub loader: &'static str,
@@ -172,6 +180,9 @@ impl LevelZero {
             if unsafe { drivers_fn(&mut ndrv, std::ptr::null_mut()) } != 0 || ndrv == 0 {
                 continue;
             }
+            if ndrv > MAX_DRIVERS {
+                continue;
+            }
             let mut drivers = vec![std::ptr::null_mut::<c_void>(); ndrv as usize];
             if unsafe { drivers_fn(&mut ndrv, drivers.as_mut_ptr()) } != 0 {
                 continue;
@@ -182,14 +193,24 @@ impl LevelZero {
                 if unsafe { devices_fn(drv, &mut ndev, std::ptr::null_mut()) } != 0 || ndev == 0 {
                     continue;
                 }
+                if ndev > MAX_DEVICES_PER_DRIVER {
+                    continue;
+                }
                 let mut devs = vec![std::ptr::null_mut::<c_void>(); ndev as usize];
                 if unsafe { devices_fn(drv, &mut ndev, devs.as_mut_ptr()) } != 0 {
                     continue;
                 }
-                for &dev in devs.iter() {
+                for &dev in devs.iter().take(MAX_DEVICES_PER_DRIVER as usize) {
                     // ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2
                     let mut p = ZeDeviceProperties { stype: 0x0002_0006, ..Default::default() };
                     if unsafe { props_fn(dev, &mut p) } != 0 {
+                        continue;
+                    }
+                    // The driver wrote into a struct we sized for 1_2. A reply
+                    // claiming any other structure type means the layout on the
+                    // driver's side differs from ours, so every field read below
+                    // would be fiction - drop the device rather than report it.
+                    if p.stype != 0x0002_0006 {
                         continue;
                     }
                     let name = {
