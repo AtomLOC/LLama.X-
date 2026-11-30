@@ -137,6 +137,7 @@ Noise notes that future measurement must respect:
 | ACC-3 | model output / Goose plan | model text is only printed or used as a sampling input; the plan compiler reads a file and writes JSON — it never spawns a process, evaluates a string, or opens a socket. Plan capability is bounded by what the program does, and the program does no exec. | n/a | accepted | — |
 | ACC-4 | metadata count bounds | `sane_count` bounds a declared count by the smallest possible encoding of one element, so a lying count cannot pre-allocate; a large count of minimal scalars is still bounded by file length. 760 mutation/truncation/field-fuzz cases produced no crash and no over-allocation. | low | accepted | `tools/fuzz_gguf.py`, plus 760 ad-hoc cases this turn |
 | ACC-5 | `llz run --plan <plan.json>` → thread pool | a plan is untrusted input (`threads` is read straight from JSON), and `Pool::new` spawns exactly the number it is given. Already bounded at the allocation site: `Cpu::new` clamps to `detected*2` and maps 0 to the fast-core count, so a plan declaring `threads: 2^62` runs with 12 threads on this 6-core box. | low | accepted (already safe) | hostile plan executed: `llz: plan ... (0 ops, device cpu, threads 12)`, 2 tokens generated, exit 0 |
+| SEC-6 | Level Zero discovery (`backend/level0.rs`) | the loader DLL hands back driver/device counts the caller sizes vectors from, unclamped; `zeDeviceGetProperties` fills a struct sized for `DEVICE_PROPERTIES_1_2` with no check that the reply is that structure type. A broken or hostile driver could force an oversized allocation or make every field read fiction. | low (system-installed loader; discovery-only path) | **fixed** — counts clamped (64 drivers, 1024 devices/driver), reply `stype` verified, enumeration loop bounded | live `llz devices`: iGPU 0xfd80 + NPU 0xfd3e still discovered after the change |
 | ACC-6 | `--threads 0` | the CLI documents "0 = all cores"; `Cpu::new` resolves 0 to the fast-core count rather than spawning an empty pool (which would hang). Verified, not assumed. | low | accepted | `run ... --threads 0` → "threads 4", generates, exit 0 |
 | SEC-5 | `json.rs` `parse_val` (reached by `llz run --plan <file>`) | the JSON reader recursed per nesting level, so a **400 KB** plan file of `[[[[…` aborted the process (`has overflowed its stack`). Same class as SEC-1, different parser. | high (local DoS on an untrusted file) | **fixed** — depth threaded through `parse_val`, bounded at 64 levels; error names the limit and offset | `json::tests::deep_nesting_is_an_error_not_a_crash`, `json::tests::realistic_nesting_still_parses`, `tools/fuzz_gguf.py --engine plan` |
 
@@ -206,6 +207,18 @@ Noise notes that future measurement must respect:
    footprint.
 
 ## Log — append only, newest first
+
+### 2026-11-30 (4) — level0 discovery audited and hardened; the one unaudited backend file is now covered
+- Changed: `crates/llz/src/backend/level0.rs` — driver count clamped at 64, device count at 1024/driver,
+  `p.stype` verified after `zeDeviceGetProperties`, second enumeration loop bounded with `take()`.
+- Ran: live check `llz devices` still reports the Core 7 350, Xe iGPU (0xfd80) and NPU (0xfd3e) through
+  `ze_loader.dll`. Gate: `build.sh` exit 0, ABI CHECK OK, 24 tests, clippy 0.
+- Committed: `4c1d034`.
+- Learned: the struct layout was already correct — the explicit `_pad0` matches the repr(C) alignment
+  the compiler inserts, `name[]` is capped and the NUL scan terminates inside it. The real hazards were
+  the two unclamped allocation counts and the unverified reply stype, both driver-controlled. Severity
+  low (the loader DLL is system-installed), fixed anyway because it is the same class as SEC-1/ACC-4.
+- Next: README campaign still the top item, needs the box idle; nothing else queued.
 
 ### 2026-11-30 (3) — quiet-box campaign interrupted again; Json::write bounded; two stale threads struck
 - Campaign status: the box was idle at the start (CPU 10%, no build processes), then a peer resumed
