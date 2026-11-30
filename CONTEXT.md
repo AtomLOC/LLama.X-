@@ -160,8 +160,10 @@ Noise notes that future measurement must respect:
   pair beyond noise and loses 20–40% at the shipped thread count. B=8 is not worth building — the
   register cost per weight row dominates before bandwidth saturation. Do not revisit without a new
   kernel structure, not a wider one.
-- [ ] `--kv-iquf` is slower than f32 KV at every context measured; it exists for footprint. Decide
-  whether to keep it experimental or call it out in `--help` (README already says so).
+- [x] ~~`--kv-iquf` positioning~~ — decision (2026-11-30): stays as shipped. README documents the
+  2–3x decode cost and the footprint purpose; `--help` does not advertise it as a speed knob. Nothing
+  to change — the flag is for users who need the KV footprint, and they get the trade in the README.
+  Revisit only if a dequantize-in-attention kernel ever makes it competitive.
 - [x] ~~Head-major KV layout for the V accumulation loop~~ — shipped `3c0d899`: contiguous per-head
   reads, no measurable decode win on the loaded box (medians favour it in both regimes), kept for the
   structure. Softmax `exp` was already vectorised (`38c9fe4`).
