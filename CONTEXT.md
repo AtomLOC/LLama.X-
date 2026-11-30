@@ -165,16 +165,14 @@ Noise notes that future measurement must respect:
 - [x] ~~Head-major KV layout for the V accumulation loop~~ — shipped `3c0d899`: contiguous per-head
   reads, no measurable decode win on the loaded box (medians favour it in both regimes), kept for the
   structure. Softmax `exp` was already vectorised (`38c9fe4`).
-- [ ] `qkv_gemv` runs at 13.5 GB/s against the ~19 GB/s ceiling because it is three separate
-  dispatches per layer. Fusing them is worth ~2–3% at ctx=1; it touches unsafe pointer plumbing, so
-  it needs the paired-A/B protocol to justify itself.
+- [x] ~~Fuse qkv into one pool round~~ — already shipped (07:05 entry, `gemv_multi_prepared`), default
+  on via `plan.fused_qkv`. The open thread predates that commit; struck 2026-11-30.
 - [ ] **README perf campaign** — README says 231.9 tok/s Q4_0 t4 and 1.6 ms / 80.6 GFLOPS at 6
   threads; the quiet-box medians here are 241.7 tok/s and 0.752 ms. The README is now conservative
   rather than wrong; re-measure before editing either way.
 - [ ] `--device all` / iGPU path was not measured this turn (`--device cpu` only).
-- [ ] `Json::write` (stringify) is still recursive; it is bounded today only because a tree cannot
-  be deeper than `parse` allows (64). Worth an explicit bound if trees ever get built
-  programmatically.
+- [x] ~~`Json::write` explicit bound~~ — shipped `a524632`: `stringify` returns `Result`, errors past
+  `MAX_DEPTH` naming the tree as built-not-parsed; round-trip at exactly 64 levels stays green.
 - [x] ~~`tools/fuzz_gguf.py --engine all --cases 2000`~~ — ran 2026-11-30: **4030 cases, 0 failures**
   (the tool doubles the count across engines). Kept as an on-demand check, not a `build.sh` step —
   it costs minutes and the gate already covers the corpus at 218 cases.
@@ -206,6 +204,18 @@ Noise notes that future measurement must respect:
    footprint.
 
 ## Log — append only, newest first
+
+### 2026-11-30 (3) — quiet-box campaign interrupted again; Json::write bounded; two stale threads struck
+- Campaign status: the box was idle at the start (CPU 10%, no build processes), then a peer resumed
+  mid-run (CPU 36%, t4 spread 28.5%). Valid quiet-ish readings from the CPU-metric run: **t1 0.625
+  cpu-s, t4 1.19 cpu-s (+90%, real)**. Wall rows (t4 214–218 tok/s, t6 170) are load-contaminated —
+  do not put them in the README. README campaign stays open, third attempt.
+- Shipped `a524632`: `Json::stringify` returns `Result` and `write` errors past `MAX_DEPTH` (64) —
+  the SEC-5 class fixed for stringify too; 24 tests (was 22), clippy 0, ABI CHECK OK, gate green.
+- Learned: the stringify bound was safe only by accident (parse bounds trees); the fix message names
+  the tree as built-not-parsed so the next reader knows which contract moved.
+- Ledger hygiene: struck the fused-qkv open thread (shipped 07:05, default on) and the `Json::write`
+  thread (now done).
 
 ### 2026-11-30 (2) — head-major f32 KV cache; the V-loop thread closed as a structural win, not a measured one
 - Changed: `crates/llz/src/model.rs` (f32 KV cache `[head][position]`, `kv_head_major` with
