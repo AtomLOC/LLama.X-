@@ -175,7 +175,9 @@ Noise notes that future measurement must respect:
 - [ ] `Json::write` (stringify) is still recursive; it is bounded today only because a tree cannot
   be deeper than `parse` allows (64). Worth an explicit bound if trees ever get built
   programmatically.
-- [ ] Optionally run `tools/fuzz_gguf.py --engine all --cases 2000` as a `build.sh` step.
+- [x] ~~`tools/fuzz_gguf.py --engine all --cases 2000`~~ — ran 2026-11-30: **4030 cases, 0 failures**
+  (the tool doubles the count across engines). Kept as an on-demand check, not a `build.sh` step —
+  it costs minutes and the gate already covers the corpus at 218 cases.
 
 ## Delegation log
 
