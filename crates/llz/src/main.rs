@@ -163,7 +163,7 @@ fn cmd_devices(args: &[String]) -> i32 {
             ("opencl", s(if d.opencl_ok { "kernels built" } else { &d.opencl_log })),
             ("devices", arr(items)),
         ]);
-        println!("{}", v.stringify(2));
+        println!("{}", v.stringify(2).expect("plan stringifies"));
         return 0;
     }
     println!("Llama.Zig device inventory\n");
@@ -238,7 +238,7 @@ fn cmd_info(args: &[String]) -> i32 {
             ("file_bytes", num(cfg.file_bytes as f64)),
             ("tensors", tensors),
         ]);
-        println!("{}", v.stringify(2));
+        println!("{}", v.stringify(2).expect("plan stringifies"));
         return 0;
     }
     println!("{}", path);

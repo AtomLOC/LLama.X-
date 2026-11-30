@@ -59,14 +59,25 @@ impl Json {
         Ok(v)
     }
 
-    pub fn stringify(&self, indent: usize) -> String {
+    /// `Err` past `MAX_DEPTH`. The parser is bounded there, so a document that
+    /// parsed fine always stringifies - but a tree built programmatically (the
+    /// `obj`/`arr` helpers take any `Json`) had no bound until now, and the
+    /// recursion in `write` is the same stack risk the parser used to have.
+    pub fn stringify(&self, indent: usize) -> Result<String, String> {
         let mut out = String::new();
-        self.write(&mut out, indent, 0);
-        out
+        self.write(&mut out, indent, 0)?;
+        Ok(out)
     }
 
-    fn write(&self, out: &mut String, indent: usize, level: usize) {
+    fn write(&self, out: &mut String, indent: usize, level: usize) -> Result<(), String> {
+        if level as u32 > MAX_DEPTH {
+            return Err(format!(
+                "json: nesting deeper than {MAX_DEPTH} levels at stringify; a tree this deep was not parsed, it was built"
+            ));
+        }
         let pad = |n: usize| " ".repeat(n);
+        // The match emits bytes and returns (); errors propagate through `?`
+        // on the recursive calls and the depth check above.
         match self {
             Json::Null => out.push_str("null"),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -95,7 +106,7 @@ impl Json {
             Json::Arr(a) => {
                 if a.is_empty() {
                     out.push_str("[]");
-                    return;
+                    return Ok(());
                 }
                 out.push('[');
                 for (k, v) in a.iter().enumerate() {
@@ -106,7 +117,7 @@ impl Json {
                         out.push('\n');
                         out.push_str(&pad(indent * (level + 1)));
                     }
-                    v.write(out, indent, level + 1);
+                    v.write(out, indent, level + 1)?;
                 }
                 if indent > 0 {
                     out.push('\n');
@@ -117,7 +128,7 @@ impl Json {
             Json::Obj(m) => {
                 if m.is_empty() {
                     out.push_str("{}");
-                    return;
+                    return Ok(());
                 }
                 out.push('{');
                 for (k, (key, v)) in m.iter().enumerate() {
@@ -134,7 +145,7 @@ impl Json {
                     if indent > 0 {
                         out.push(' ');
                     }
-                    v.write(out, indent, level + 1);
+                    v.write(out, indent, level + 1)?;
                 }
                 if indent > 0 {
                     out.push('\n');
@@ -143,6 +154,7 @@ impl Json {
                 out.push('}');
             }
         }
+        Ok(())
     }
 }
 
@@ -367,5 +379,33 @@ mod tests {
             deep.push(']');
         }
         assert!(Json::parse(&deep).is_ok(), "60 levels is inside the budget");
+    }
+
+    /// `write` recurses too, so a tree built programmatically - not parsed -
+    /// must hit the same bound loudly instead of taking the stack down. The
+    /// helpers `obj`/`arr` accept any `Json`, so nothing stops a caller from
+    /// building 200 levels.
+    #[test]
+    fn stringifying_a_deeply_built_tree_errors_instead_of_crashing() {
+        let mut v = Json::Num(0.0);
+        for _ in 0..200 {
+            v = arr(vec![v]);
+        }
+        let err = match v.stringify(0) {
+            Ok(_) => panic!("a 200-deep built tree stringified; the bound is not enforced"),
+            Err(e) => e,
+        };
+        assert!(err.contains("deeper than"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn a_max_depth_parse_round_trips_through_stringify() {
+        // Exactly 64 levels: what parse allows, stringify must emit back.
+        let mut v = Json::Num(1.0);
+        for _ in 0..64 {
+            v = arr(vec![v]);
+        }
+        let text = v.stringify(0).expect("64 levels stringifies");
+        assert_eq!(Json::parse(&text).expect("reparse"), v);
     }
 }

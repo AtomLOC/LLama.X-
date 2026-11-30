@@ -12,7 +12,7 @@ fn json_roundtrip() {
     assert_eq!(v.get("layers").and_then(|v| v.as_usize()), Some(4));
     assert_eq!(v.get("fused").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(v.get("schedule").and_then(|v| v.as_arr()).map(|a| a.len()), Some(2));
-    let again = Json::parse(&v.stringify(0)).expect("reparse");
+    let again = Json::parse(&v.stringify(0).expect("stringifies")).expect("reparse");
     assert_eq!(again, v);
 }
 
