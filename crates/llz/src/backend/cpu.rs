@@ -63,6 +63,19 @@ mod ffi {
             n_out: usize,
             k: usize,
         );
+        pub fn llz_gemv_q4_0_quad(
+            w: *const u8,
+            xq8a: *const u8,
+            xq8b: *const u8,
+            xq8c: *const u8,
+            xq8d: *const u8,
+            ya: *mut f32,
+            yb: *mut f32,
+            yc: *mut f32,
+            yd: *mut f32,
+            n_out: usize,
+            k: usize,
+        );
         pub fn llz_gemv_f32(w: *const f32, x: *const f32, y: *mut f32, n_out: usize, k: usize);
         pub fn llz_gemv_f16(w: *const u8, x: *const f32, y: *mut f32, n_out: usize, k: usize);
         pub fn llz_rmsnorm(x: *const f32, w: *const f32, out: *mut f32, n: usize, eps: f32);
@@ -239,6 +252,12 @@ pub struct Task {
     /// Zero on every single-token task.
     pub x2: usize,
     pub y2: usize,
+    /// Third and fourth activation/output pairs for the quad kernel (kind 12).
+    /// Zero on every other task.
+    pub x3: usize,
+    pub x4: usize,
+    pub y3: usize,
+    pub y4: usize,
 }
 
 impl Task {
@@ -266,6 +285,19 @@ impl Task {
                 self.x2 as *const u8,
                 self.y as *mut f32,
                 self.y2 as *mut f32,
+                self.rows,
+                self.k,
+            ),
+            12 => ffi::llz_gemv_q4_0_quad(
+                self.w as *const u8,
+                self.x as *const u8,
+                self.x2 as *const u8,
+                self.x3 as *const u8,
+                self.x4 as *const u8,
+                self.y as *mut f32,
+                self.y2 as *mut f32,
+                self.y3 as *mut f32,
+                self.y4 as *mut f32,
                 self.rows,
                 self.k,
             ),
@@ -680,7 +712,7 @@ impl Cpu {
         let want = if work < self.par_threshold { 1 } else { self.threads };
         let budget = (want * self.chunks_per_thread).clamp(1, MAX_TASKS);
         let mut tasks =
-            [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0 };
+            [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 };
                 MAX_TASKS];
         let mut count = 0usize;
         for (i, (w, y)) in ws.iter().zip(ys.iter_mut()).enumerate() {
@@ -708,6 +740,7 @@ impl Cpu {
                     aux: 0,
                     x2: 0,
                     y2: 0,
+                    x3: 0, x4: 0, y3: 0, y4: 0,
                 };
                 count += 1;
             }
@@ -765,7 +798,7 @@ impl Cpu {
         let want = if work < self.par_threshold { 1 } else { self.threads };
         let budget = (want * self.chunks_per_thread).clamp(1, MAX_TASKS);
         let mut tasks =
-            [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0 };
+            [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 };
                 MAX_TASKS];
         let mut count = 0usize;
         for (i, ((w, ya), yb)) in ws.iter().zip(ya.iter_mut()).zip(yb.iter_mut()).enumerate() {
@@ -792,6 +825,7 @@ impl Cpu {
                     aux: 0,
                     x2: xb.as_ptr() as usize,
                     y2: (yb.as_mut_ptr() as usize) + row0 * 4,
+                    x3: 0, x4: 0, y3: 0, y4: 0,
                 };
                 count += 1;
             }
@@ -900,11 +934,11 @@ impl Cpu {
         let want = if work < self.par_threshold { 1 } else { self.threads };
         let chunks = (want * self.chunks_per_thread).min(n_out).clamp(1, MAX_TASKS);
         if chunks == 1 {
-            let t = Task { kind: pair_kind, w, w2: 0, x: xa, y: ya, rows: n_out, k, aux: 0, x2: xb, y2: yb };
+            let t = Task { kind: pair_kind, w, w2: 0, x: xa, y: ya, rows: n_out, k, aux: 0, x2: xb, y2: yb, x3: 0, x4: 0, y3: 0, y4: 0 };
             unsafe { t.run() };
             return;
         }
-        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0 }; MAX_TASKS];
+        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 }; MAX_TASKS];
         let mut count = 0usize;
         for i in 0..chunks {
             let row0 = n_out * i / chunks;
@@ -923,6 +957,115 @@ impl Cpu {
                 aux: 0,
                 x2: xb,
                 y2: (yb as *mut f32).wrapping_add(row0) as usize,
+                x3: 0, x4: 0, y3: 0, y4: 0,
+            };
+            count += 1;
+        }
+        self.dispatch_tasks(&tasks[..count]);
+    }
+
+    /// `y = W * x` for **four** activation rows against one weight stream, for
+    /// prefill. Same contract as `gemv_pair`: only Q4_0 has a quad kernel, so
+    /// anything else falls back to four `gemv` calls, which is slower but
+    /// correct, so a caller never has to ask what a tensor is quantized as.
+    /// Bit-identical per token to four `gemv` calls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_quad(
+        &self,
+        w: &Tensor,
+        x: &[&[f32]; 4],
+        y: &mut [&mut [f32]; 4],
+        s: &mut [&mut [u8]; 4],
+    ) {
+        for (xi, si) in x.iter().zip(s.iter()) {
+            assert_eq!(xi.len(), w.cols, "gemv_quad input width");
+            assert!(si.len() >= w.cols / 32 * 34, "q8 scratch too small");
+        }
+        for yi in y.iter() {
+            assert!(yi.len() >= w.rows, "gemv_quad output rows");
+        }
+        let kind = match &w.w {
+            Weight::Q4_0(_) => Some(KKind::Q4_0),
+            _ => None,
+        };
+        let Some(kind) = kind else {
+            for i in 0..4 {
+                self.gemv(w, x[i], y[i], s[i]);
+            }
+            return;
+        };
+        let qbytes = w.cols / 32 * 34;
+        for si in s.iter() {
+            assert!(si.len() >= qbytes, "q8 scratch too small");
+        }
+        for i in 0..4 {
+            unsafe {
+                ffi::llz_quantize_q8_0(x[i].as_ptr(), s[i].as_mut_ptr(), w.cols);
+            }
+        }
+        let raw = w.w.raw().expect("raw blocks");
+        self.dispatch_quad(
+            raw.as_ptr() as usize,
+            [s[0].as_ptr() as usize, s[1].as_ptr() as usize, s[2].as_ptr() as usize, s[3].as_ptr() as usize],
+            [y[0].as_mut_ptr() as usize, y[1].as_mut_ptr() as usize, y[2].as_mut_ptr() as usize, y[3].as_mut_ptr() as usize],
+            w.rows,
+            w.cols,
+            kind,
+        );
+    }
+
+    /// Row-split a quad GEMV across the pool. The split is identical to
+    /// `dispatch`, so a quad call and its four single calls bind the same rows
+    /// to the same threads and stay bit-comparable.
+    fn dispatch_quad(
+        &self,
+        w: usize,
+        xs: [usize; 4],
+        ys: [usize; 4],
+        n_out: usize,
+        k: usize,
+        kind: KKind,
+    ) {
+        debug_assert!(matches!(kind, KKind::Q4_0), "gemv_quad only dispatches Q4_0");
+        let rb = kind.block_bytes(k);
+        let work = n_out.saturating_mul(k);
+        let want = if work < self.par_threshold { 1 } else { self.threads };
+        let chunks = (want * self.chunks_per_thread).min(n_out).clamp(1, MAX_TASKS);
+        if chunks == 1 {
+            let t = Task {
+                kind: 12,
+                w, w2: 0,
+                x: xs[0], y: ys[0],
+                rows: n_out, k, aux: 0,
+                x2: xs[1], y2: ys[1],
+                x3: xs[2], x4: xs[3],
+                y3: ys[2], y4: ys[3],
+            };
+            unsafe { t.run() };
+            return;
+        }
+        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 }; MAX_TASKS];
+        let mut count = 0usize;
+        for i in 0..chunks {
+            let row0 = n_out * i / chunks;
+            let row1 = n_out * (i + 1) / chunks;
+            if row1 <= row0 {
+                continue;
+            }
+            tasks[count] = Task {
+                kind: 12,
+                w: (w as *const u8).wrapping_add(row0 * rb) as usize,
+                w2: 0,
+                x: xs[0],
+                y: (ys[0] as *mut f32).wrapping_add(row0) as usize,
+                rows: row1 - row0,
+                k,
+                aux: 0,
+                x2: xs[1],
+                y2: (ys[1] as *mut f32).wrapping_add(row0) as usize,
+                x3: xs[2], x4: xs[3],
+                y3: (ys[2] as *mut f32).wrapping_add(row0) as usize,
+                y4: (ys[3] as *mut f32).wrapping_add(row0) as usize,
             };
             count += 1;
         }
@@ -941,11 +1084,11 @@ impl Cpu {
         let want = if work < self.par_threshold { 1 } else { self.threads };
         let chunks = (want * self.chunks_per_thread).min(n_out).clamp(1, MAX_TASKS);
         if chunks == 1 {
-            let t = Task { kind: kind.id(), w, w2: 0, x, y, rows: n_out, k, aux: 0, x2: 0, y2: 0 };
+            let t = Task { kind: kind.id(), w, w2: 0, x, y, rows: n_out, k, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 };
             unsafe { t.run() };
             return;
         }
-        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0 }; MAX_TASKS];
+        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 }; MAX_TASKS];
         let mut count = 0usize;
         for i in 0..chunks {
             let row0 = n_out * i / chunks;
@@ -973,6 +1116,7 @@ impl Cpu {
                 aux: 0,
                 x2: 0,
                 y2: 0,
+                x3: 0, x4: 0, y3: 0, y4: 0,
             };
             count += 1;
         }
@@ -1017,13 +1161,14 @@ impl Cpu {
                 aux: scheme.id() as u8,
                 x2: 0,
                 y2: 0,
+                x3: 0, x4: 0, y3: 0, y4: 0,
             };
             unsafe { t.run() }
             return;
         }
         let bstride = k / 32 * block_bytes(base_dtype);
         let rstride = k / 32 * block_bytes(scheme.res());
-        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0 }; MAX_TASKS];
+        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 }; MAX_TASKS];
         let mut count = 0usize;
         for i in 0..chunks {
             let row0 = n_out * i / chunks;
@@ -1042,6 +1187,7 @@ impl Cpu {
                 aux: scheme.id() as u8,
                 x2: 0,
                 y2: 0,
+                x3: 0, x4: 0, y3: 0, y4: 0,
             };
             count += 1;
         }

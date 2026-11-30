@@ -67,6 +67,20 @@ void llz_gemv_quf(const uint8_t *base, const uint8_t *res, const uint8_t *xq8, f
 void llz_gemv_f32(const float *w, const float *x, float *y, size_t n_out, size_t k);
 void llz_gemv_f16(const uint8_t *w, const float *x, float *y, size_t n_out, size_t k);
 
+/* Paired and quad GEMV: two or four activation rows against one weight
+ * stream, for prefill. Bit-identical per token to the corresponding
+ * single-token calls; every stream uses the layouts declared above.
+ * These were bound by the Rust runtime before they appeared here - the
+ * header is now the whole surface again. */
+void llz_gemv_q4_0_pair(const uint8_t *w, const uint8_t *xq8a, const uint8_t *xq8b,
+                        float *ya, float *yb, size_t n_out, size_t k);
+void llz_gemv_q8_0_pair(const uint8_t *w, const uint8_t *xq8a, const uint8_t *xq8b,
+                        float *ya, float *yb, size_t n_out, size_t k);
+void llz_gemv_q4_0_quad(const uint8_t *w, const uint8_t *xq8a, const uint8_t *xq8b,
+                        const uint8_t *xq8c, const uint8_t *xq8d,
+                        float *ya, float *yb, float *yc, float *yd,
+                        size_t n_out, size_t k);
+
 void llz_rmsnorm(const float *x, const float *w, float *out, size_t n, float eps);
 void llz_softmax(float *x, size_t n);
 void llz_rope_apply(float *q, float *k, size_t n_head, size_t n_kv, size_t head_dim,

@@ -77,6 +77,28 @@ int main(void) {
     }
     check("gemv q4_0 (relative)", qerr < 0.05, qerr);
 
+    /* The paired and quad kernels must be bit-identical per token to the
+     * single-token calls: compare raw float bits, not a tolerance. */
+    {
+        float xs[4][32];
+        float ys1[4][32], ys4[4][32];
+        uint8_t qs[4][32 / 32 * LLZ_Q8_0_BYTES];
+        for (int t = 0; t < 4; t++) {
+            for (int i = 0; i < 32; i++) xs[t][i] = (float)(i + 1) * (t + 1) + 0.25f;
+            llz_quantize_q8_0(xs[t], qs[t], 32);
+            llz_gemv_q4_0(qw4, qs[t], ys1[t], 32, 32);
+        }
+        llz_gemv_q4_0_pair(qw4, qs[0], qs[1], ys4[0], ys4[1], 32, 32);
+        llz_gemv_q4_0_quad(qw4, qs[0], qs[1], qs[2], qs[3], ys4[0], ys4[1], ys4[2], ys4[3], 32, 32);
+        int bit_diff = 0;
+        for (int t = 0; t < 4; t++) {
+            for (int i = 0; i < 32; i++) {
+                if (memcmp(&ys1[t][i], &ys4[t][i], sizeof(float)) != 0) bit_diff++;
+            }
+        }
+        check("gemv q4_0 pair/quad bit-identical", bit_diff == 0, (double)bit_diff);
+    }
+
     /* ---- low-bit blocks and the QUF pair ------------------------------ */
     uint8_t q2[64 / 32 * LLZ_Q2_0_BYTES];
     llz_quantize_q2_0(x, q2, 64);

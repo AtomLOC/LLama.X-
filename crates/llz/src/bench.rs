@@ -234,6 +234,104 @@ pub fn kernels_sized(threads: usize, with_gpu: bool, rows: usize, cols: usize) -
         max_err: pair_err,
     });
 
+    // Quad: four activation rows against one weight stream. Measured
+    // **alternating with the pair**, not after it, for the same cold-buffer
+    // reason the pair is measured alternating with the single-token path.
+    // `ms` is per token (a quarter of the wall time), so it compares directly
+    // with the single-token and pair rows above. Width 4 already lost at one
+    // thread (09f2af1); these rows exist to settle it where the prefill win
+    // lives - several threads each keeping weight streams in flight.
+    let x3: Vec<f32> = (0..cols).map(|_| rng(&mut seed)).collect();
+    let x4: Vec<f32> = (0..cols).map(|_| rng(&mut seed)).collect();
+    let mut ya2 = vec![0.0f32; rows];
+    let mut yb2 = vec![0.0f32; rows];
+    let mut yq1: [Vec<f32>; 4] = [vec![0.0; rows], vec![0.0; rows], vec![0.0; rows], vec![0.0; rows]];
+    let mut yqn: [Vec<f32>; 4] = [vec![0.0; rows], vec![0.0; rows], vec![0.0; rows], vec![0.0; rows]];
+    let mut sq1: [Vec<u8>; 4] = [vec![0; cols / 32 * 34], vec![0; cols / 32 * 34], vec![0; cols / 32 * 34], vec![0; cols / 32 * 34]];
+    let mut sqn: [Vec<u8>; 4] = [vec![0; cols / 32 * 34], vec![0; cols / 32 * 34], vec![0; cols / 32 * 34], vec![0; cols / 32 * 34]];
+    let (
+        (pair_1t_q, quad_1t),
+        (pair_nt_q, quad_nt),
+    ) = (
+        best_of_pair(
+            5,
+            || {
+                cpu1.gemv_pair(&t, &x, &x2, &mut ya2, &mut yb2, &mut scratch_p, &mut scratch_p2);
+            },
+            || {
+                let xs: [&[f32]; 4] = [&x, &x2, &x3, &x4];
+                let [s0, s1, s2, s3] = &mut sq1;
+                let [v0, v1, v2, v3] = &mut yq1;
+                let ss: &mut [&mut [u8]; 4] =
+                    &mut [s0.as_mut_slice(), s1.as_mut_slice(), s2.as_mut_slice(), s3.as_mut_slice()];
+                let ys: &mut [&mut [f32]; 4] =
+                    &mut [v0.as_mut_slice(), v1.as_mut_slice(), v2.as_mut_slice(), v3.as_mut_slice()];
+                cpu1.gemv_quad(&t, &xs, ys, ss);
+            },
+        ),
+        best_of_pair(
+            5,
+            || {
+                cpun.gemv_pair(&t, &x, &x2, &mut ya2, &mut yb2, &mut scratch_p, &mut scratch_p2);
+            },
+            || {
+                let xs: [&[f32]; 4] = [&x, &x2, &x3, &x4];
+                let [s0, s1, s2, s3] = &mut sqn;
+                let [v0, v1, v2, v3] = &mut yqn;
+                let ss: &mut [&mut [u8]; 4] =
+                    &mut [s0.as_mut_slice(), s1.as_mut_slice(), s2.as_mut_slice(), s3.as_mut_slice()];
+                let ys: &mut [&mut [f32]; 4] =
+                    &mut [v0.as_mut_slice(), v1.as_mut_slice(), v2.as_mut_slice(), v3.as_mut_slice()];
+                cpun.gemv_quad(&t, &xs, ys, ss);
+            },
+        ),
+    );
+    // Same hard equality contract as the pair: run the four tokens through the
+    // single-token path and compare exactly.
+    let mut quad_err = 0.0f32;
+    let mut yref: [Vec<f32>; 4] = [vec![0.0; rows], vec![0.0; rows], vec![0.0; rows], vec![0.0; rows]];
+    let mut sref = vec![0u8; cols / 32 * 34];
+    let xs: [&[f32]; 4] = [&x, &x2, &x3, &x4];
+    for i in 0..4 {
+        cpu1.gemv(&t, xs[i], &mut yref[i], &mut sref);
+    }
+    for tok in 0..4 {
+        for i in 0..rows {
+            quad_err = quad_err.max((yq1[tok][i] - yref[tok][i]).abs());
+        }
+    }
+    out.push(KernelRow {
+        label: "zig quad (4 tokens), 1 thread".into(),
+        ms: quad_1t * 1000.0 / 4.0,
+        gflops: flops / (quad_1t * 1000.0 / 4.0) / 1e6,
+        speedup: ms_ref / (quad_1t * 1000.0 / 4.0),
+        max_err: quad_err,
+    });
+    out.push(KernelRow {
+        label: format!("zig quad (4 tokens), {threads} threads"),
+        ms: quad_nt * 1000.0 / 4.0,
+        gflops: flops / (quad_nt * 1000.0 / 4.0) / 1e6,
+        speedup: ms_ref / (quad_nt * 1000.0 / 4.0),
+        max_err: quad_err,
+    });
+    // The pair numbers re-measured next to the quad are the honest baseline for
+    // the width question; expose them as a ratio row so the table answers
+    // "does width 4 pay over width 2" without cross-run arithmetic.
+    out.push(KernelRow {
+        label: "pair re-measured next to quad, 1 thread".into(),
+        ms: pair_1t_q * 1000.0 / 2.0,
+        gflops: flops / (pair_1t_q * 1000.0 / 2.0) / 1e6,
+        speedup: ms_ref / (pair_1t_q * 1000.0 / 2.0),
+        max_err: pair_err,
+    });
+    out.push(KernelRow {
+        label: format!("pair re-measured next to quad, {threads} threads"),
+        ms: pair_nt_q * 1000.0 / 2.0,
+        gflops: flops / (pair_nt_q * 1000.0 / 2.0) / 1e6,
+        speedup: ms_ref / (pair_nt_q * 1000.0 / 2.0),
+        max_err: pair_err,
+    });
+
     if with_gpu {
         if let Some(mut cl) = OpenCl::open() {
             if cl.compiled {

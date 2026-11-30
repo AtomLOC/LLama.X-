@@ -593,7 +593,46 @@ fn quf_tensors_fall_back_instead_of_panicking() {
         cpu.gemv_multi_prepared(&[&t4], &xq, &mut outs);
     }
     assert_eq!(one4, fused4, "fused path changed a Q4_0 result");
+    // quad entry point: four single calls, bit for bit, on a plain Q4_0
+    // tensor; a QUF tensor must fall back rather than panic.
+    {
+        let x3: Vec<f32> = (0..cols).map(|_| rnd()).collect();
+        let x4: Vec<f32> = (0..cols).map(|_| rnd()).collect();
+        let (mut y0, mut y1, mut y2v, mut y3v) =
+            (vec![0.0f32; rows], vec![0.0f32; rows], vec![0.0f32; rows], vec![0.0f32; rows]);
+        let (mut q0, mut q1, mut q2, mut q3) =
+            (vec![0.0f32; rows], vec![0.0f32; rows], vec![0.0f32; rows], vec![0.0f32; rows]);
+        let mut s0 = vec![0u8; cols / 32 * 34];
+        let mut s1 = vec![0u8; cols / 32 * 34];
+        let mut s2 = vec![0u8; cols / 32 * 34];
+        let mut s3 = vec![0u8; cols / 32 * 34];
+        cpu.gemv(&t4, &x, &mut y0, &mut s0);
+        cpu.gemv(&t4, &x2, &mut y1, &mut s1);
+        cpu.gemv(&t4, &x3, &mut y2v, &mut s2);
+        cpu.gemv(&t4, &x4, &mut y3v, &mut s3);
+        cpu.gemv_quad(
+            &t4,
+            &[&x, &x2, &x3, &x4],
+            &mut [q0.as_mut_slice(), q1.as_mut_slice(), q2.as_mut_slice(), q3.as_mut_slice()],
+            &mut [s0.as_mut_slice(), s1.as_mut_slice(), s2.as_mut_slice(), s3.as_mut_slice()],
+        );
+        assert_eq!(y0, q0, "gemv_quad changed token 0");
+        assert_eq!(y1, q1, "gemv_quad changed token 1");
+        assert_eq!(y2v, q2, "gemv_quad changed token 2");
+        assert_eq!(y3v, q3, "gemv_quad changed token 3");
+        // QUF falls back, it does not panic.
+        cpu.gemv_quad(
+            &t,
+            &[&x, &x2, &x3, &x4],
+            &mut [q0.as_mut_slice(), q1.as_mut_slice(), q2.as_mut_slice(), q3.as_mut_slice()],
+            &mut [s0.as_mut_slice(), s1.as_mut_slice(), s2.as_mut_slice(), s3.as_mut_slice()],
+        );
+        cpu.gemv(&t, &x, &mut y0, &mut s0);
+        assert_eq!(y0, q0, "gemv_quad must fall back to the single path for QUF");
+    }
+
 }
+
 
 #[test]
 fn fused_pair_round_is_bit_identical_per_token() {
