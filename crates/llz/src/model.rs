@@ -468,6 +468,15 @@ pub struct Runner {
     pair_prefill: bool,
     pub s: Scratch,
     kv_stride: usize,
+    /// f32 KV caches store `[head][position][head_dim]`, so one head's whole
+    /// K and V history is a contiguous stream and `attnHead` reads it with a
+    /// stride of exactly `head_dim`. The write path pays it back: a token's
+    /// rows go to `n_kv` separate locations instead of one. In decode the
+    /// rows are written once and read back once per later position per head,
+    /// so the read side dominates. `LLZ_KV_POSMAJOR=1` restores the old
+    /// `[position][head_dim]` layout; the two must be bit-identical in
+    /// output, and that is the only thing a caller may rely on.
+    kv_head_major: bool,
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
     /// Per-phase timings, collected only when `LLZ_PROFILE=1`.
@@ -622,6 +631,7 @@ impl Runner {
             kvq_v: if model_quant { vec![KvIquf::new(n_ctx, kv_stride, keep_v); n_layer] } else { Vec::new() },
             s,
             kv_stride,
+            kv_head_major: std::env::var("LLZ_KV_POSMAJOR").as_deref() != Ok("1"),
             rope_cos,
             rope_sin,
             prof: if std::env::var("LLZ_PROFILE").as_deref() == Ok("1") {
@@ -695,6 +705,22 @@ impl Runner {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+    }
+
+    /// Cache slice parameters for one value head under the active layout.
+    /// `(start, row_stride, head_arg)` are exactly what `attnHead` wants:
+    /// head-major stores one head's rows contiguously (start at the head's
+    /// block, stride `hd`, head 0); position-major strides across positions
+    /// and offsets inside the row as before. Both address identical values,
+    /// so both produce identical attention arithmetic.
+    fn kv_view(head_major: bool, n_ctx: usize, kv_stride: usize, kvh: usize, hd: usize) -> (usize, usize, usize) {
+        // Associated so it can be called while `self.s` is mutably borrowed:
+        // the caller hoists the three fields into locals before the loop.
+        if head_major {
+            (kvh * n_ctx * hd, hd, 0)
+        } else {
+            (0, kv_stride, kvh)
+        }
     }
 
     pub fn threads(&self) -> usize {
@@ -816,46 +842,64 @@ impl Runner {
                 );
                 tick.mark(3); // rope
 
-                let stride = self.kv_stride;
                 {
                     let (kc, vc) = (&mut self.kv_k[l], &mut self.kv_v[l]);
-                    let (o0, o1) = (pos0 * stride, pos1 * stride);
-                    kc[o0..o0 + n_kv * hd].copy_from_slice(&s.k[..n_kv * hd]);
-                    vc[o0..o0 + n_kv * hd].copy_from_slice(&s.v[..n_kv * hd]);
-                    kc[o1..o1 + n_kv * hd].copy_from_slice(&kb[..n_kv * hd]);
-                    vc[o1..o1 + n_kv * hd].copy_from_slice(&vb[..n_kv * hd]);
+                    if self.kv_head_major {
+                        let hstride = self.n_ctx * hd;
+                        for kvh in 0..n_kv {
+                            let base = kvh * hstride;
+                            kc[base + pos0 * hd..base + (pos0 + 1) * hd]
+                                .copy_from_slice(&s.k[kvh * hd..(kvh + 1) * hd]);
+                            vc[base + pos0 * hd..base + (pos0 + 1) * hd]
+                                .copy_from_slice(&s.v[kvh * hd..(kvh + 1) * hd]);
+                            kc[base + pos1 * hd..base + (pos1 + 1) * hd]
+                                .copy_from_slice(&kb[kvh * hd..(kvh + 1) * hd]);
+                            vc[base + pos1 * hd..base + (pos1 + 1) * hd]
+                                .copy_from_slice(&vb[kvh * hd..(kvh + 1) * hd]);
+                        }
+                    } else {
+                        let stride = self.kv_stride;
+                        let (o0, o1) = (pos0 * stride, pos1 * stride);
+                        kc[o0..o0 + n_kv * hd].copy_from_slice(&s.k[..n_kv * hd]);
+                        vc[o0..o0 + n_kv * hd].copy_from_slice(&s.v[..n_kv * hd]);
+                        kc[o1..o1 + n_kv * hd].copy_from_slice(&kb[..n_kv * hd]);
+                        vc[o1..o1 + n_kv * hd].copy_from_slice(&vb[..n_kv * hd]);
+                    }
                 }
                 tick.mark(4); // kv_write
+                let (kv_head_major, n_ctx_hm, kv_stride_hm) = (self.kv_head_major, self.n_ctx, self.kv_stride);
 
                 // Token A sees positions 0..=pos0, token B sees 0..=pos1 (which
                 // includes A's K/V, written just above).
                 for h in 0..n_head {
                     let kvh = h * n_kv / n_head;
+                    let (start, stride, head) = Self::kv_view(kv_head_major, n_ctx_hm, kv_stride_hm, kvh, hd);
                     cpu.attn_head(
                         &s.q[h * hd..(h + 1) * hd],
-                        &self.kv_k[l],
-                        &self.kv_v[l],
+                        &self.kv_k[l][start..],
+                        &self.kv_v[l][start..],
                         &mut s.attn[h * hd..(h + 1) * hd],
                         &mut s.scores,
                         pos0 + 1,
                         stride,
                         hd,
-                        kvh,
+                        head,
                         scale,
                     );
                 }
                 for h in 0..n_head {
                     let kvh = h * n_kv / n_head;
+                    let (start, stride, head) = Self::kv_view(kv_head_major, n_ctx_hm, kv_stride_hm, kvh, hd);
                     cpu.attn_head(
                         &qb[h * hd..(h + 1) * hd],
-                        &self.kv_k[l],
-                        &self.kv_v[l],
+                        &self.kv_k[l][start..],
+                        &self.kv_v[l][start..],
                         &mut attnb[h * hd..(h + 1) * hd],
                         &mut s.scores,
                         pos1 + 1,
                         stride,
                         hd,
-                        kvh,
+                        head,
                         scale,
                     );
                 }
@@ -994,12 +1038,22 @@ impl Runner {
                 } else {
                     let kc = &mut self.kv_k[l];
                     let vc = &mut self.kv_v[l];
-                    let off = pos * self.kv_stride;
-                    kc[off..off + n_kv * hd].copy_from_slice(&s.k[..n_kv * hd]);
-                    vc[off..off + n_kv * hd].copy_from_slice(&s.v[..n_kv * hd]);
+                    if self.kv_head_major {
+                        let hstride = self.n_ctx * hd;
+                        for kvh in 0..n_kv {
+                            let base = kvh * hstride + pos * hd;
+                            kc[base..base + hd].copy_from_slice(&s.k[kvh * hd..(kvh + 1) * hd]);
+                            vc[base..base + hd].copy_from_slice(&s.v[kvh * hd..(kvh + 1) * hd]);
+                        }
+                    } else {
+                        let off = pos * self.kv_stride;
+                        kc[off..off + n_kv * hd].copy_from_slice(&s.k[..n_kv * hd]);
+                        vc[off..off + n_kv * hd].copy_from_slice(&s.v[..n_kv * hd]);
+                    }
                 }
                 tick.mark(4); // kv_write
 
+                let (kv_head_major, n_ctx_hm, kv_stride_hm) = (self.kv_head_major, self.n_ctx, self.kv_stride);
                 let n_ctx_now = pos + 1;
                 for h in 0..n_head {
                     let kvh = h * n_kv / n_head;
@@ -1021,16 +1075,17 @@ impl Runner {
                             scale,
                         );
                     } else {
+                        let (start, stride, head) = Self::kv_view(kv_head_major, n_ctx_hm, kv_stride_hm, kvh, hd);
                         cpu.attn_head(
                             &s.q[h * hd..(h + 1) * hd],
-                            &self.kv_k[l],
-                            &self.kv_v[l],
+                            &self.kv_k[l][start..],
+                            &self.kv_v[l][start..],
                             &mut s.attn[h * hd..(h + 1) * hd],
                             &mut s.scores,
                             n_ctx_now,
-                            self.kv_stride,
+                            stride,
                             hd,
-                            kvh,
+                            head,
                             scale,
                         );
                     }
