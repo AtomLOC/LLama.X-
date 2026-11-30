@@ -1,6 +1,6 @@
 # CONTEXT
 
-_Updated: 2026-11-17 10:00 · commits 8aa799a…a1fa5dd · turn 8 (argon)_
+_Updated: 2026-11-30 · commits …fba0bbe · turn 9 (argon)_
 
 ## State — what is true right now
 
@@ -139,7 +139,9 @@ Noise notes that future measurement must respect:
 
 ## Perf reject list — do not retry
 
-- Nothing reverted this turn (no optimization was attempted; the turn was gate + security + baseline).
+- **GEMV batch width 4 (and by extension 8)**, at 1 thread (`09f2af1`) and at t4/t6 (`fba0bbe`):
+  more activations per weight row lose to the pair's 2 — eight accumulators per weight row cost more
+  than the further traffic cut returns. The pair is the batching optimum for this kernel structure.
 - **Do not baseline while a delegated child is compiling**: 55 tok/s measured vs 204 tok/s quiet on
   the same case. A 3.7x error, not a regression.
 
@@ -150,13 +152,11 @@ Noise notes that future measurement must respect:
 - [x] ~~Commit the turn's work~~ — `31cb987` (fixes) and `7af4f00` (bench matrix).
 - [x] ~~Resolve the 5–6 thread region~~ — 6-thread CPU cost 3.27 → 1.445 cpu-s by cutting the idle
   spin budget to 100 (`8c35b53`); `LLZ_CHUNKS` swept and left at 4.
-- [ ] **Batched prefill — the biggest remaining lever.** Prefill is token-at-a-time, so every prompt
-  token re-reads all ~86 MiB of weights: 512 tokens is ~44 GB of traffic (~3.1 s at ~165 tok/s), while
-  the 16-token decode that follows takes 0.12 s. A batched GEMV (B=8 over prompt tokens) reads the
-  weights once per 8 tokens. Needs: a batched Q4_0/Q8_0 kernel (B accumulators per weight block),
-  causal masking inside the batch (token t may only attend to ≤ t), per-token KV writes, logits only
-  for the last token. **Do not half-implement it**: start with the acceptance test and the kernel
-  signature, not with edits to `forward`.
+- [x] ~~Batched prefill~~ — shipped as the pair (`cf3c36a`, +80% prefill); wider batching is dead.
+  Width 4 was measured at 1 thread (`09f2af1`) **and now at t4/t6** (`fba0bbe`): it never beats the
+  pair beyond noise and loses 20–40% at the shipped thread count. B=8 is not worth building — the
+  register cost per weight row dominates before bandwidth saturation. Do not revisit without a new
+  kernel structure, not a wider one.
 - [ ] `--kv-iquf` is slower than f32 KV at every context measured; it exists for footprint. Decide
   whether to keep it experimental or call it out in `--help` (README already says so).
 - [ ] Softmax `exp` is a few percent of a long-context step (61k calls/token at 512 ctx); vectorising
@@ -200,6 +200,26 @@ Noise notes that future measurement must respect:
    footprint.
 
 ## Log — append only, newest first
+
+### 2026-11-30 — width 4 killed at the thread counts where prefill wins; ABI header gap closed
+- Changed: `crates/llz/src/backend/cpu.rs` (`llz_gemv_q4_0_quad` extern, Task kinds gain `x3/x4/y3/y4`,
+  kind 12, `gemv_quad`/`dispatch_quad`), `crates/llz/src/bench.rs` (quad rows measured alternating with
+  the pair, plus pair re-measured next to quad), `crates/llz/src/tests.rs` (quad equality + QUF fallback),
+  `c/llz_kernels.h` (pair + quad declared — the pair kernels were bound by Rust but missing from the
+  header it claims pins the surface), `c/abi_check.c` (pair/quad must be bit-identical to the
+  single-token kernel, memcmp not tolerance).
+- Ran: `bench-kernels --threads 4/6 --device cpu`, 16384x4096 per token — 1t pair 5.42–6.22 vs quad
+  5.19–6.49; **t4 pair 1.95–2.27 vs quad 2.70**; t6 pair 1.83 vs quad 1.87 (tie within this box's noise).
+  Width 4 never beats width 2; at the shipped thread count it loses 20–40%. Gate: `build.sh` exit 0,
+  ABI CHECK OK, "gemv q4_0 pair/quad bit-identical PASS 0.000000", 22 tests, clippy 0, budget 3.64%.
+- Committed: `fba0bbe`. The forward path is untouched; the pair stays the shipped prefill width.
+- Learned: (1) 09f2af1 rejected width 4 at **1 thread** but its own conclusion said the win is a
+  multi-thread bandwidth effect — the un-tested case was t4, and it loses there too, so the register
+  cost of 8 accumulators per weight row dominates before bandwidth saturation is reached. (2) The box
+  now carries 3 peer Argon loops (PlasmaVex, Unsloth_X_PLUS_FOA, unsloth_X_PLUS), so absolute numbers
+  are inflated again — only the interleaved quad-vs-pair rows inside one process are comparable.
+- Next: head-major KV layout for the V accumulation loop (long-context decode), or the quiet-box
+  README campaign if the peers ever go idle.
 
 ### 2026-11-17 10:00 — iGPU weight cache keyed by content; the -5 did not reproduce
 - Changed: `crates/llz/src/backend/opencl.rs` (`fingerprint`, `weight_buffer` key), `crates/llz/src/tests.rs`
