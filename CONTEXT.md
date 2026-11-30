@@ -1,6 +1,6 @@
 # CONTEXT
 
-_Updated: 2026-11-30 · commits …fba0bbe · turn 9 (argon)_
+_Updated: 2026-11-30 · commits …3c0d899 · turn 9 (argon)_
 
 ## State — what is true right now
 
@@ -97,6 +97,9 @@ Windows, models from `models/`, 3 runs each, median then best, warmup excluded.
 | Q4_0 GEMV scalar reference, same matrix | 8ea3654 | 46.88 | ms | same |
 | `build.sh` full gate (warm) | 8ea3654 | 33 | s | `./build.sh` |
 
+| decode, 512-token prompt, t4, KV layout A/B | 3c0d899 | 7.44 (hm) vs 7.91 (pm) cpu-s — noise, medians favour hm | cpu-s | `bench_matrix.py --env LLZ_KV_POSMAJOR=0,1 --args "--prompt-tokens 512" --rounds 6` |
+| decode, 1-token prompt, t4, KV layout A/B | 3c0d899 | 1.156 (hm) vs 1.18 (pm) cpu-s — noise | cpu-s | same, no `--prompt-tokens` |
+
 Noise notes that future measurement must respect:
 
 - **The 6-thread GEMV row is not a usable instrument** on this box: 0.887 / 0.903 / 0.975 / 1.300 /
@@ -159,8 +162,9 @@ Noise notes that future measurement must respect:
   kernel structure, not a wider one.
 - [ ] `--kv-iquf` is slower than f32 KV at every context measured; it exists for footprint. Decide
   whether to keep it experimental or call it out in `--help` (README already says so).
-- [ ] Softmax `exp` is a few percent of a long-context step (61k calls/token at 512 ctx); vectorising
-  it is the next small win after batching, and it must be checked against the ABI numerics first.
+- [x] ~~Head-major KV layout for the V accumulation loop~~ — shipped `3c0d899`: contiguous per-head
+  reads, no measurable decode win on the loaded box (medians favour it in both regimes), kept for the
+  structure. Softmax `exp` was already vectorised (`38c9fe4`).
 - [ ] `qkv_gemv` runs at 13.5 GB/s against the ~19 GB/s ceiling because it is three separate
   dispatches per layer. Fusing them is worth ~2–3% at ctx=1; it touches unsafe pointer plumbing, so
   it needs the paired-A/B protocol to justify itself.
@@ -200,6 +204,25 @@ Noise notes that future measurement must respect:
    footprint.
 
 ## Log — append only, newest first
+
+### 2026-11-30 (2) — head-major f32 KV cache; the V-loop thread closed as a structural win, not a measured one
+- Changed: `crates/llz/src/model.rs` (f32 KV cache `[head][position]`, `kv_head_major` with
+  `LLZ_KV_POSMAJOR=1` escape hatch, `kv_view` helper, both write sites and both attn call sites).
+  The Zig `attnHead` kernel is untouched — it receives a per-head base pointer and stride `hd`.
+- Ran: greedy output identical over 32 tokens (smollm-135m-q4_0) and 24 (tiny-q4_0) between layouts.
+  Interleaved `bench_matrix.py --metric cpu`, 6 rounds, t4, box under 3 peer loops: decode @512
+  head-major 7.44 vs pos-major 7.91 cpu-s (noise, medians favour head-major); decode @1 token 1.156 vs
+  1.18 (noise). No regression at either regime. Gate: `build.sh` exit 0, ABI CHECK OK, 22 tests,
+  clippy 0.
+- Committed: `3c0d899`.
+- Learned: (1) The write-path penalty the layout change buys (n_kv strided copies per token) does not
+  show at 1-token context either — KV writes are 21.7 us/step against a 649 us step. (2) A layout
+  change whose benefit is cache-line efficiency cannot be *measured* on this box while three peer
+  loops compile; the honest claim is "no regression, medians favour, structure improves". (3) The
+  kernel-side `attnHead` never needed a change because it was already parameterised by (base, stride,
+  head) — the layout was a Rust-side indexing decision all along.
+- Next: the remaining decode levers are ffn/qkv (weights-bound, 51.5%+22.7% of a 512-token step) —
+  i.e. the quiet-box README campaign and possibly a fused qkv dispatch; the KV-layout thread is done.
 
 ### 2026-11-30 — width 4 killed at the thread counts where prefill wins; ABI header gap closed
 - Changed: `crates/llz/src/backend/cpu.rs` (`llz_gemv_q4_0_quad` extern, Task kinds gain `x3/x4/y3/y4`,
