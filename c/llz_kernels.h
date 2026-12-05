@@ -11,6 +11,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -83,8 +84,9 @@ void llz_gemv_q4_0_quad(const uint8_t *w, const uint8_t *xq8a, const uint8_t *xq
 
 void llz_rmsnorm(const float *x, const float *w, float *out, size_t n, float eps);
 void llz_softmax(float *x, size_t n);
+/* neox: rotate (x[i], x[i + head_dim/2]) instead of (x[2i], x[2i+1]). */
 void llz_rope_apply(float *q, float *k, size_t n_head, size_t n_kv, size_t head_dim,
-                    const float *cos_tab, const float *sin_tab);
+                    const float *cos_tab, const float *sin_tab, uint32_t neox);
 void llz_silu_mul(float *gate, const float *up, float *out, size_t n);
 void llz_add_inplace(float *dst, const float *src, size_t n);
 void llz_attn_head(const float *q, const float *kc, const float *vc, float *out,

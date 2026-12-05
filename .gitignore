@@ -13,6 +13,9 @@ kernels/zig-out
 
 # models are generated or downloaded, never committed
 /models/*.gguf
+/models/*.quf
+# except the tiny container that build.sh round-trips
+!/models/tiny-q4_0-quf12r.quf
 
 # vendored Goose toolchain (13 MB, fetched by build.sh on demand)
 /.toolchain

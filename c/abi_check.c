@@ -185,8 +185,19 @@ int main(void) {
     /* rope with an identity table must not change the vector */
     float qbuf[4] = {1.0f, 2.0f, 3.0f, 4.0f};
     float cos0[2] = {1.0f, 1.0f}, sin0[2] = {0.0f, 0.0f};
-    llz_rope_apply(qbuf, qbuf, 1, 1, 4, cos0, sin0);
+    llz_rope_apply(qbuf, qbuf, 1, 1, 4, cos0, sin0, 0);
     check("rope identity table", qbuf[0] == 1.0f && qbuf[3] == 4.0f, (double)qbuf[0]);
+
+    /* half-split rotation pairs x[i] with x[i + head_dim/2], so a quarter turn
+       (cos 0, sin 1) maps [1,2,3,4] to [-3,-4,1,2] and not to [-2,1,-4,3] */
+    float nb[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    float nk[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    float cosq[2] = {0.0f, 0.0f}, sinq[2] = {1.0f, 1.0f};
+    llz_rope_apply(nb, nk, 1, 1, 4, cosq, sinq, 1);
+    check("rope neox quarter turn",
+          nb[0] == -3.0f && nb[1] == -4.0f && nb[2] == 1.0f && nb[3] == 2.0f
+              && nk[3] == 2.0f,
+          (double)nb[0]);
 
     /* one-token attention returns v */
     float q1[2] = {0.0f, 0.0f}, kc[2] = {1.0f, 1.0f}, vc[2] = {5.0f, -5.0f};

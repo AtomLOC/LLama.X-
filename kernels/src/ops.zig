@@ -108,6 +108,27 @@ pub fn ropeApply(x: [*]f32, n_heads: usize, head_dim: usize, cos: [*]const f32, 
     }
 }
 
+/// Rotary position embedding, half-split (NeoX / "rotate_half") style: the pair
+/// is (x[i], x[i + head_dim/2]) inside one head. qwen2 and qwen3 store their
+/// q/k weights in the HF layout, so this is the rotation they need; a llama
+/// file is permuted at conversion time and takes `ropeApply` instead.
+pub fn ropeApplyNeox(x: [*]f32, n_heads: usize, head_dim: usize, cos: [*]const f32, sin: [*]const f32) void {
+    const half = head_dim / 2;
+    var h: usize = 0;
+    while (h < n_heads) : (h += 1) {
+        const base = x + h * head_dim;
+        var i: usize = 0;
+        while (i < half) : (i += 1) {
+            const c = cos[i];
+            const s = sin[i];
+            const x0 = base[i];
+            const x1 = base[i + half];
+            base[i] = x0 * c - x1 * s;
+            base[i + half] = x0 * s + x1 * c;
+        }
+    }
+}
+
 /// out[i] = silu(gate[i]) * up[i]
 pub fn siluMul(gate: [*]f32, up: [*]const f32, out: [*]f32, n: usize) void {
     const lanes = 8;

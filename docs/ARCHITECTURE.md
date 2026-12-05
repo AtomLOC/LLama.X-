@@ -54,22 +54,33 @@ Everything crosses as plain integers, floats and pointers:
 void llz_gemv_q4_0(const uint8_t *w, const uint8_t *xq8, float *y, size_t n_out, size_t k);
 void llz_rmsnorm(const float *x, const float *w, float *out, size_t n, float eps);
 void llz_rope_apply(float *q, float *k, size_t n_head, size_t n_kv, size_t head_dim,
-                    const float *cos_tab, const float *sin_tab);
+                    const float *cos_tab, const float *sin_tab, uint32_t neox);
 ```
 
 RoPE takes precomputed cos/sin tables. That keeps libm out of the kernel (the
 static library does not link a C runtime at all) and removes a `sin`/`cos` pair
 per head per token. The tables are built once per context in Rust.
 
+The rotation itself comes in two conventions and a file gets the one its
+architecture uses. `llama`-family weights are stored pre-permuted for adjacent
+pairs `(2i, 2i+1)`; the `qwen` files keep Hugging Face order and need the
+half-split `(i, i + head_dim/2)` rotation. Getting this wrong is not subtle:
+Qwen3-1.7B scores perplexity 20.62 with the half-split tables and 247.54 with
+adjacent pairs on the same 111 tokens.
+
 ## Decode path per token
 
-For each of `n_layer` layers:
+For each entry in the model's plan -- one entry per block application, which is
+one entry per stored block for a plain model and a repeated middle group for a
+looped one:
 
 1. `rmsnorm(x, attn_norm)` → `xn`
 2. `q = Wq·xn`, `k = Wk·xn`, `v = Wv·xn` (one shared Q8_0 quantization of `xn`
-   when the plan sets `fused_qkv`)
-3. RoPE on `q`, `k` with the position's cos/sin slice
-4. append `k`, `v` to the layer's cache at `pos`
+   when the plan sets `fused_qkv`); `qwen3` follows this with a per-head RMSNorm
+   over `head_dim`, using `attn_q_norm` and `attn_k_norm`
+3. RoPE on `q`, `k` with the position's cos/sin slice, in the file's convention
+4. append `k`, `v` to this application's cache at `pos` (one cache per
+   application, so a repeated block sees its own history each round)
 5. per query head: `attn_head` (scores, softmax, weighted V) with GQA mapping
    `kv = h * n_kv / n_head`
 6. `x += Wo·attn`

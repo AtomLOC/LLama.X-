@@ -31,9 +31,11 @@ USAGE:
   llz run <model.gguf> [options]            generate text
   llz bench <model.gguf> [options]          end-to-end tokens/s
   llz bench-kernels [options]               kernel microbenchmarks
+  llz decompile <model> -o <out.gguf>       dequantize QUF/GGUF to plain GGUF
   llz quf list                              the six QUF pairs and their sizes
   llz quf build <in.gguf> -o <out.gguf>      write a QUF container
   llz quf eval <in.gguf>                    quality table against normal GGUFs
+  llz quf decompile <in> -o <out.gguf>      merge QUF base+residual to plain GGUF
 
 QUF is a base GGUF block stream plus a residual block stream: Q8+Q4 is QUF12,
 Q4+Q8 is QUF12R (R swaps which stage is the base), Q4+Q2 is QUF6, Q2+Q4 is
@@ -43,6 +45,11 @@ RUN OPTIONS:
   -p, --prompt <text>       prompt (default: empty / BOS)
   -n, --tokens <N>          tokens to generate (default 64)
       --temp <F>            temperature, 0 = greedy (default 0.8)
+      --reasoner <model>    stage-1 reasoner model (dual-model mode)
+      --output-model <m>    stage-2 output model (dual-model mode)
+      --reasoner-tokens <N> tokens for reasoner stage (default: -n)
+      --reasoner-template   prompt template with {prompt}
+      --output-template     prompt template with {prompt},{reasoning}
       --top-k <N>           top-k cutoff (default 40)
       --top-p <F>           nucleus cutoff (default 0.95)
       --repeat-penalty <F>  repetition penalty (default 1.1)
@@ -77,6 +84,7 @@ fn main() {
         "ppl" => cmd_ppl(rest),
         "bench" => cmd_bench(rest),
         "bench-kernels" => cmd_bench_kernels(rest),
+        "decompile" => cmd_decompile(rest),
         "quf" => cmd_quf(rest),
         "version" | "--version" => {
             println!("llz {} (kernels v{})", env!("CARGO_PKG_VERSION"), backend::cpu::kernel_version());
@@ -382,18 +390,31 @@ fn cmd_run(args: &[String]) -> i32 {
         "--top-p",
         "--repeat-penalty",
         "--seed",
-        "--threads",
         "--ctx",
-        "--device",
         "--plan",
-        "--kv-keep",
-        "--kv-keep-k",
-        "--kv-keep-v",
+        "--threads",
+        "--device",
+        "--kv-iquf-keep-k",
+        "--kv-iquf-keep-v",
+        "--reasoner",
+        "--output-model",
+        "--reasoner-tokens",
+        "--reasoner-template",
+        "--output-template",
     ];
     let Some(path) = positional(args, &with_value).into_iter().next() else {
         eprintln!("usage: llz run <model.gguf> -p \"prompt\"");
+        eprintln!("       llz run --reasoner <A.gguf> --output-model <B.gguf> -p \"prompt\"");
         return 2;
     };
+
+    let reasoner_path = flag(args, "--reasoner").map(|s| s.to_string());
+    let output_path = flag(args, "--output-model").map(|s| s.to_string());
+    if reasoner_path.is_some() || output_path.is_some() {
+        let reasoner = reasoner_path.unwrap_or_else(|| path.clone());
+        let output = output_path.unwrap_or_else(|| path.clone());
+        return cmd_run_dual(args, &reasoner, &output);
+    }
 
     let mut plan = backend::Plan::fallback(0, "cpu");
     if let Some(pp) = flag(args, "--plan") {
@@ -417,10 +438,9 @@ fn cmd_run(args: &[String]) -> i32 {
     let threads = parse_usize(args, "--threads", plan.threads);
     let n_ctx = parse_usize(args, "--ctx", 2048);
 
-    let t0 = Instant::now();
-    let mut model = match Model::load(&path, threads) {
+    let model = match Model::load(&path, threads) {
         Ok(mut m) => {
-            m.kv_quant = has(args, "--kv-iquf");
+            m.cpu.quf_base_only = has(args, "--quf-base");
             let (kk, kv) = keep_flags(args);
             if let Some(k) = kk {
                 m.kv_keep_k = k;
@@ -435,26 +455,13 @@ fn cmd_run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if has(args, "--quf-base") {
-        model.cpu.quf_base_only = true;
-    }
-    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let cfg_summary = format!(
-        "{} | {}L {}H/{}KV | {} embd | {}",
-        model.cfg.name,
-        model.cfg.n_layer,
-        model.cfg.n_head,
-        model.cfg.n_head_kv,
-        model.cfg.n_embd,
-        model.cfg.dtype.name()
-    );
-    let mut runner = Runner::new(model, n_ctx);
-    runner.set_plan(plan.clone());
-    let prompt_text = flag(args, "-p").or(flag(args, "--prompt")).unwrap_or("").to_string();
+    let prompt_text = flag(args, "-p")
+        .or_else(|| flag(args, "--prompt"))
+        .unwrap_or("Once upon a time,");
     let mut prompt_ids = Vec::new();
-    runner.model.tok.encode(&prompt_text, &mut prompt_ids);
+    model.tok.encode(prompt_text, &mut prompt_ids);
     if prompt_ids.is_empty() {
-        prompt_ids.push(runner.model.cfg.bos);
+        prompt_ids.push(model.cfg.bos);
     }
 
     let stream = !has(args, "--no-stream");
@@ -467,17 +474,9 @@ fn cmd_run(args: &[String]) -> i32 {
         seed: parse_usize(args, "--seed", 1234) as u64,
     };
 
-    eprintln!("llz: {cfg_summary}");
-    eprintln!(
-        "llz: plan {} ({} ops, device {}, threads {}) | {:.0} ms load",
-        plan.source, plan.ops, plan.device, runner.threads(), load_ms
-    );
-    if plan.device != "cpu" {
-        eprintln!(
-            "llz: note: plan targets `{}`; its kernels are measured by `llz bench-kernels --device {}`,\n     but the transformer graph currently executes on the CPU backend",
-            plan.device, plan.device
-        );
-    }
+    let mut runner = Runner::new(model, n_ctx);
+    eprintln!("llz: loaded {} ({})", path, n_ctx);
+    eprintln!("llz: plan {} ({} ops, device {}, threads {})", plan.source, plan.ops, plan.device, runner.threads());
     if stream {
         print!("{prompt_text}");
         let _ = std::io::stdout().flush();
@@ -508,13 +507,125 @@ fn cmd_run(args: &[String]) -> i32 {
         stats.decode_ms,
         wall
     );
-    if let Some(r) = runner.kv_iquf_report() {
-        print_kv_cache(&r);
-    }
     0
 }
 
-// ---------------------------------------------------------------- logits
+fn cmd_run_dual(args: &[String], reasoner_path: &str, output_path: &str) -> i32 {
+    let prompt_text = flag(args, "-p")
+        .or_else(|| flag(args, "--prompt"))
+        .unwrap_or("Once upon a time,");
+    let reasoner_tokens = parse_usize(
+        args,
+        "--reasoner-tokens",
+        parse_usize(args, "-n", parse_usize(args, "--tokens", 128)),
+    );
+    let output_tokens = parse_usize(args, "-n", parse_usize(args, "--tokens", 128));
+    let reasoner_tpl = flag(args, "--reasoner-template").unwrap_or(
+        "Reason through the request step by step.\n\nRequest:\n{prompt}\n\nReasoning:\n",
+    );
+    let output_tpl = flag(args, "--output-template").unwrap_or(
+        "Use the reasoning to produce the final answer.\n\nRequest:\n{prompt}\n\nReasoning:\n{reasoning}\n\nAnswer:\n",
+    );
+
+    eprintln!("llz: dual mode | reasoner={reasoner_path} | output={output_path}");
+
+    let reasoner_prompt = reasoner_tpl.replace("{prompt}", prompt_text);
+    eprintln!("llz: stage 1/2 reasoning...");
+    let (reasoning, rstats) =
+        match run_one_model(args, reasoner_path, &reasoner_prompt, reasoner_tokens, true) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: reasoner: {e}");
+                return 1;
+            }
+        };
+    eprintln!(
+        "llz: reasoner done | prefill {:.1} tok/s | decode {:.2} tok/s",
+        rstats.prefill_tps(),
+        rstats.decode_tps()
+    );
+
+    let output_prompt = output_tpl
+        .replace("{prompt}", prompt_text)
+        .replace("{reasoning}", reasoning.trim());
+    eprintln!("llz: stage 2/2 output...");
+    let (answer, ostats) =
+        match run_one_model(args, output_path, &output_prompt, output_tokens, false) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: output: {e}");
+                return 1;
+            }
+        };
+    eprintln!(
+        "llz: output done | prefill {:.1} tok/s | decode {:.2} tok/s",
+        ostats.prefill_tps(),
+        ostats.decode_tps()
+    );
+    println!("{answer}");
+    0
+}
+
+fn run_one_model(
+    args: &[String],
+    path: &str,
+    prompt_text: &str,
+    max_tokens: usize,
+    stream: bool,
+) -> Result<(String, model::Stats), String> {
+    let mut plan = backend::Plan::fallback(0, "cpu");
+    if let Some(pp) = flag(args, "--plan") {
+        let txt =
+            std::fs::read_to_string(pp).map_err(|e| format!("cannot read plan {pp}: {e}"))?;
+        plan = backend::Plan::from_json(&txt, pp).map_err(|e| format!("bad plan {pp}: {e}"))?;
+    }
+    if let Some(d) = flag(args, "--device") {
+        plan.device = d.to_string();
+    }
+    let threads = parse_usize(args, "--threads", plan.threads);
+    let n_ctx = parse_usize(args, "--ctx", 2048);
+
+    let mut model = Model::load(path, threads)?;
+    model.cpu.quf_base_only = has(args, "--quf-base");
+    let (kk, kv) = keep_flags(args);
+    if let Some(k) = kk {
+        model.kv_keep_k = k;
+    }
+    if let Some(v) = kv {
+        model.kv_keep_v = v;
+    }
+
+    let mut prompt_ids = Vec::new();
+    model.tok.encode(prompt_text, &mut prompt_ids);
+    if prompt_ids.is_empty() {
+        prompt_ids.push(model.cfg.bos);
+    }
+
+    let params = GenParams {
+        max_tokens,
+        temp: parse_f32(args, "--temp", 0.8),
+        top_k: parse_usize(args, "--top-k", 40),
+        top_p: parse_f32(args, "--top-p", 0.95),
+        repeat_penalty: parse_f32(args, "--repeat-penalty", 1.1),
+        seed: parse_usize(args, "--seed", 1234) as u64,
+    };
+
+    let mut runner = Runner::new(model, n_ctx);
+    let tok = runner.model.tok.clone();
+    let mut text = String::new();
+    let (_ids, stats) = runner.generate(&prompt_ids, &params, |id| {
+        let piece = tok.decode(&[id], false);
+        text.push_str(&piece);
+        if stream {
+            print!("{piece}");
+            let _ = std::io::stdout().flush();
+        }
+    });
+    if stream {
+        println!();
+    }
+    Ok((text, stats))
+}
 
 fn cmd_logits(args: &[String]) -> i32 {
     let with_value = ["--ids", "--ctx", "--threads"];
@@ -720,12 +831,14 @@ fn cmd_quf(args: &[String]) -> i32 {
             0
         }
         "build" => {
-            let with_value = ["-o", "--out", "--scheme"];
+            let with_value = ["-o", "--out", "--scheme", "--prune"];
             let Some(path) = positional(&args[1..], &with_value).into_iter().next() else {
-                eprintln!("usage: llz quf build <in.gguf> [-o out.gguf] [--scheme quf12r]");
+                eprintln!(
+                    "usage: llz quf build <in.gguf> [-o out.gguf] [--scheme quf6] [--prune name1,name2]"
+                );
                 return 2;
             };
-            let name = flag(args, "--scheme").unwrap_or("quf12r");
+            let name = flag(args, "--scheme").unwrap_or("quf6");
             let target = if name == "f16" {
                 quf::Target::F16
             } else {
@@ -739,6 +852,9 @@ fn cmd_quf(args: &[String]) -> i32 {
                     }
                 }
             };
+            let prune: Vec<String> = flag(args, "--prune")
+                .map(|s| s.split(',').filter(|p| !p.is_empty()).map(|p| p.to_string()).collect())
+                .unwrap_or_default();
             let out = flag(args, "-o").or(flag(args, "--out")).map(|s| s.to_string()).unwrap_or_else(|| {
                 let stem = path
                     .strip_suffix(".gguf")
@@ -748,7 +864,7 @@ fn cmd_quf(args: &[String]) -> i32 {
                 format!("{stem}-{}.{ext}", target.name())
             });
             let t = Instant::now();
-            match quf::build(&path, &out, target) {
+            match quf::build_with(&path, &out, target, &prune) {
                 Ok(r) => {
                     println!(
                         "{} -> {}",
@@ -766,7 +882,10 @@ fn cmd_quf(args: &[String]) -> i32 {
                             println!("  scheme     f16 reference build, 16.00 bits/weight")
                         }
                     }
-                    println!("  tensors    {} quantized as pairs, norms and auxiliary tables copied", r.tensors);
+                    println!(
+                        "  tensors    {} quantized as pairs ({} pruned to base-only), norms and auxiliary tables copied",
+                        r.tensors, r.pruned
+                    );
                     println!(
                         "  size       {:.1} MiB -> {:.1} MiB ({:+.1}%) in {:.1}s",
                         r.source_bytes as f64 / 1048576.0,
@@ -831,9 +950,56 @@ fn cmd_quf(args: &[String]) -> i32 {
             );
             0
         }
+        "decompile" => cmd_decompile(&args[1..]),
         other => {
-            eprintln!("unknown quf subcommand `{other}`\n\nusage: llz quf list | build | eval");
+            eprintln!("unknown quf subcommand `{other}`
+
+usage: llz quf list | build | eval | decompile");
             2
+        }
+    }
+}
+
+fn cmd_decompile(args: &[String]) -> i32 {
+    let pos = positional(args, &["-o", "--dtype"]);
+    let model = if let Some(p) = pos.first() {
+        p.as_str()
+    } else {
+        eprintln!("usage: llz decompile <model.gguf|model.quf> -o <out.gguf> [--dtype f16|f32]");
+        return 2;
+    };
+    let out = match flag(args, "-o").or_else(|| flag(args, "--out")) {
+        Some(o) => o,
+        None => {
+            eprintln!("error: -o <out.gguf> is required");
+            return 2;
+        }
+    };
+    let dtype = match flag(args, "--dtype") {
+        Some(d) => match quf::DecompileDtype::parse(d) {
+            Some(dt) => dt,
+            None => {
+                eprintln!("error: unknown --dtype `{d}` (expected f16 or f32)");
+                return 2;
+            }
+        },
+        None => quf::DecompileDtype::F16,
+    };
+    eprintln!("decompiling {model} -> {out} ({})", dtype.name());
+    match quf::decompile(model, out, dtype) {
+        Ok(r) => {
+            println!(
+                "decompiled {} tensors -> {} ({:.2} MiB, {})",
+                r.tensors,
+                out,
+                r.out_bytes as f64 / (1024.0 * 1024.0),
+                r.dtype.name()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
         }
     }
 }

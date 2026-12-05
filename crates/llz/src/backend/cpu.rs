@@ -90,6 +90,7 @@ mod ffi {
             head_dim: usize,
             cos: *const f32,
             sin: *const f32,
+            neox: u32,
         );
         pub fn llz_silu_mul(gate: *mut f32, up: *const f32, out: *mut f32, n: usize);
         pub fn llz_add_inplace(dst: *mut f32, src: *const f32, n: usize);
@@ -1203,6 +1204,14 @@ impl Cpu {
         unsafe { ffi::llz_rmsnorm(x.as_ptr(), w.as_ptr(), out.as_mut_ptr(), x.len(), eps) }
     }
 
+    /// Same kernel with `out == x`. The Zig version finishes the sum of squares
+    /// before it writes any element, so aliasing is safe and QK-norm can run on
+    /// a head in place without a scratch copy.
+    pub fn rmsnorm_inplace(&self, x: &mut [f32], w: &[f32], eps: f32) {
+        let n = x.len();
+        unsafe { ffi::llz_rmsnorm(x.as_ptr(), w.as_ptr(), x.as_mut_ptr(), n, eps) }
+    }
+
     // sampler path entry point; the kernels are already exported for Goose.
     #[allow(dead_code)]
     pub fn softmax(&self, x: &mut [f32]) {
@@ -1220,6 +1229,7 @@ impl Cpu {
         head_dim: usize,
         cos: &[f32],
         sin: &[f32],
+        neox: bool,
     ) {
         assert!(cos.len() >= head_dim / 2 && sin.len() >= head_dim / 2);
         unsafe {
@@ -1231,6 +1241,7 @@ impl Cpu {
                 head_dim,
                 cos.as_ptr(),
                 sin.as_ptr(),
+                neox as u32,
             )
         }
     }

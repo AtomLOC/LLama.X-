@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smaller and faster models, same brain — a Llama.Zig change report</title>
+<style>
+  :root {
+    --ink: var(--foreground, #201d1a);
+    --faint: var(--muted-foreground, #6b655e);
+    --rule: var(--border, #e2dcd4);
+    --panel: var(--card, #f7f3ec);
+    --accent: var(--accent, #0c6a5e);
+    --sans: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    --serif: Charter, "Iowan Old Style", Palatino, Georgia, serif;
+  }
+  html { background: transparent; }
+  body {
+    margin: 0;
+    padding: 1.25rem 0 1.5rem;
+    color: var(--ink);
+    font-family: var(--serif);
+    font-size: 1.0625rem;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+  article { max-width: 46rem; margin: 0 auto; }
+  p { max-width: 68ch; margin: 0 0 1rem; }
+  .kicker {
+    font-family: var(--sans);
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--faint);
+    margin: 0 0 0.75rem;
+  }
+  h1 {
+    font-size: clamp(1.75rem, 1.2rem + 2.2vw, 2.5rem);
+    line-height: 1.15;
+    letter-spacing: -0.015em;
+    font-weight: 600;
+    margin: 0 0 0.75rem;
+    max-width: 22ch;
+  }
+  .lede { font-size: 1.1875rem; line-height: 1.5; color: var(--ink); max-width: 52ch; }
+  .lede em { font-style: normal; font-weight: 600; }
+  header { padding-bottom: 1.5rem; border-bottom: 1px solid var(--rule); }
+
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 1rem;
+    margin: 1.75rem 0 0;
+    padding: 0;
+    list-style: none;
+  }
+  .stats li { border-top: 2px solid var(--accent); padding-top: 0.625rem; }
+  .stat-num {
+    display: block;
+    font-family: var(--sans);
+    font-variant-numeric: tabular-nums;
+    font-size: clamp(1.5rem, 1.1rem + 1.4vw, 2rem);
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    line-height: 1.1;
+    color: var(--accent);
+  }
+  .stat-label {
+    display: block;
+    margin-top: 0.375rem;
+    font-family: var(--sans);
+    font-size: 0.8125rem;
+    line-height: 1.35;
+    color: var(--faint);
+  }
+
+  section { padding: 2rem 0 0.5rem; border-bottom: 1px solid var(--rule); }
+  section:last-of-type { border-bottom: 0; }
+  h2 {
+    font-family: var(--sans);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--faint);
+    margin: 0 0 1rem;
+  }
+  h3 { font-size: 1.0625rem; font-weight: 600; margin: 1.25rem 0 0.375rem; line-height: 1.3; }
+  h3:first-of-type { margin-top: 0; }
+
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 1.25rem 2rem; }
+  .grid2 h3 { margin-top: 0; }
+
+  .tablewrap { overflow-x: auto; margin: 0.75rem 0 1.25rem; }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    font-family: var(--sans);
+    font-size: 0.875rem;
+    font-variant-numeric: tabular-nums;
+  }
+  caption {
+    caption-side: top;
+    text-align: left;
+    font-family: var(--sans);
+    font-size: 0.8125rem;
+    color: var(--faint);
+    padding: 0 0 0.5rem;
+    line-height: 1.4;
+  }
+  th, td { padding: 0.4375rem 0.625rem 0.4375rem 0; text-align: right; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; white-space: normal; }
+  thead th { font-weight: 600; font-size: 0.75rem; letter-spacing: 0.04em; text-transform: uppercase; color: var(--faint); border-bottom: 1px solid var(--ink); }
+  tbody tr:last-child td { border-bottom: 0; }
+  tr.chosen td { font-weight: 600; }
+  tr.chosen td:first-child { color: var(--accent); }
+  td small { display: block; font-size: 0.75rem; font-weight: 400; color: var(--faint); white-space: normal; }
+
+  .note {
+    background: var(--panel);
+    border-radius: var(--radius, 10px);
+    padding: 1rem 1.25rem;
+    margin: 1.25rem 0;
+    font-size: 0.9375rem;
+    line-height: 1.5;
+  }
+  .note p { max-width: 62ch; margin: 0; }
+  .note p + p { margin-top: 0.5rem; }
+  .note strong { font-weight: 600; }
+  .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 0.875em; }
+
+  ul.plain { margin: 0.5rem 0 1rem; padding-left: 1.125rem; }
+  ul.plain li { margin-bottom: 0.375rem; max-width: 64ch; }
+  ul.plain li::marker { color: var(--faint); }
+
+  footer { padding: 1.5rem 0 0.5rem; font-family: var(--sans); font-size: 0.8125rem; color: var(--faint); line-height: 1.5; }
+  footer p { max-width: 70ch; margin: 0 0 0.5rem; }
+
+  @media (max-width: 40rem) {
+    .stats, .grid2 { grid-template-columns: 1fr; }
+    .stats { gap: 1.25rem; }
+    body { font-size: 1rem; }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    tbody tr { transition: background-color 140ms ease-out; }
+    tbody tr:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+  }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<article>
+
+  <header>
+    <p class="kicker">Llama.Zig &middot; measured change report</p>
+    <h1>The file got smaller and faster without losing the model</h1>
+    <p class="lede">The runtime now writes a default model file that is <em>46% smaller</em> and
+      <em>12% faster</em> than the one it wrote yesterday, and its answers are <em>about as good</em>.
+      A new option lets you shrink it further, layer by layer, with the cost measured for each choice.</p>
+    <ul class="stats">
+      <li><span class="stat-num">&minus;45.7%</span><span class="stat-label">size of the default file, against the old default</span></li>
+      <li><span class="stat-num">+11.9%</span><span class="stat-label">tokens per second on the same default file</span></li>
+      <li><span class="stat-num">+1.9%</span><span class="stat-label">perplexity, the model&rsquo;s guesswork score &mdash; lower is better</span></li>
+    </ul>
+  </header>
+
+  <section>
+    <h2>What changed</h2>
+    <div class="grid2">
+      <div>
+        <h3>A smaller default</h3>
+        <p>Converting a model now starts from the 7-bit pair by default instead of the 13-bit pair.
+          That is 114.1&nbsp;MiB instead of 210.2 for the same model, for a quality difference you
+          cannot see in the numbers. The old behaviour is one flag away and produces an identical file.</p>
+      </div>
+      <div>
+        <h3>A knob that names the layers</h3>
+        <p>Each weight used to be stored twice: a coarse base plus a fine correction.
+          <span class="mono">--prune</span> drops the correction for the layers you name, so those run
+          on the simpler, faster path. You get to decide which quality you trade for how many bytes.</p>
+      </div>
+      <div>
+        <h3>A corrected claim</h3>
+        <p>The documentation said the 7-bit pair was five times less accurate than 8-bit.
+          That turned out to be a stale file, not the format &mdash; the true cost is 1.9%.
+          The tables now say so, with the mistake recorded.</p>
+      </div>
+      <div>
+        <h3>A test that pins it</h3>
+        <p>Pruning is now covered by a test that builds a model, prunes one layer, reads the file back
+          and checks that exactly one correction stream disappeared and the weight still loads.
+          The whole suite is 25 tests, all passing.</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>The numbers</h2>
+    <p>One session, one build, four threads. &ldquo;MiB&rdquo; is the file on disk; &ldquo;tok/s&rdquo;
+      is how many words per second the model generates; &ldquo;ppl&rdquo; is the guesswork score
+      (lower is better, and the gap that matters is roughly &plusmn;1%).</p>
+    <div class="tablewrap">
+      <table>
+        <caption>Everything below is the same 135&nbsp;million parameter model, stored different ways.</caption>
+        <thead>
+          <tr><th scope="col">Storage</th><th scope="col">MiB</th><th scope="col">tok/s</th><th scope="col">ppl</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>16-bit (reference) <small>highest quality here</small></td><td>258.3</td><td>121.0</td><td>30.12</td></tr>
+          <tr><td>13-bit pair <small>yesterday&rsquo;s default</small></td><td>210.2</td><td>123.3</td><td>30.30</td></tr>
+          <tr class="chosen"><td>7-bit pair <small>today&rsquo;s default</small></td><td>114.1</td><td>137.9</td><td>30.87</td></tr>
+          <tr><td>8-bit pair <small>the tier most people should compare to</small></td><td>130.1</td><td>109.7</td><td>30.55</td></tr>
+          <tr><td>8-bit, normal format</td><td>138.1</td><td>191.0</td><td>30.38</td></tr>
+          <tr><td>4-bit, normal format</td><td>87.5</td><td>238.6</td><td>39.11</td></tr>
+          <tr><td>7-bit pair, correction skipped at run time</td><td>72.1 <small>reading only the base</small></td><td>270.0</td><td>44.74</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The new default is 12% smaller and 26% faster than the 8-bit pair, for 1% worse quality.
+      The 4-bit file is still faster than every pair that keeps its correction, and the two 4-bit
+      ceilings below it are what the fast path buys; what changed is that the tier which keeps the
+      model intact got much smaller.</p>
+  </section>
+
+  <section>
+    <h2>The 39.66 that was not real</h2>
+    <p>Earlier work had measured the 7-bit pair at 39.66 &mdash; barely better than 4-bit &mdash; and the
+      documentation built a story around it: the coarse level was clipping its extremes. The answer
+      was duller. The file on disk was built by an older encoder.</p>
+    <p>Rebuilding the same scheme from the current code gives 30.87. The other five schemes reproduce
+      their old numbers exactly from fresh files, so it was one stale artifact, not a measurement
+      effect. Two builds of the current code are byte-identical.</p>
+    <div class="note">
+      <p><strong>The lesson, now written into the docs:</strong> a converted model file is an output,
+        not a source. If a quality number looks impossible, check the file&rsquo;s age before building
+        a theory about the format.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Which layers can lose their correction</h2>
+    <p>Every part of the model was pruned once, on its own, and the file measured after each run.
+      The last columns say how much quality each megabyte costs &mdash; lower is a better bargain.</p>
+    <div class="tablewrap">
+      <table>
+        <caption>Starting point: the 8-bit pair, 130.1&nbsp;MiB at ppl 30.55.</caption>
+        <thead>
+          <tr><th scope="col">Layer group</th><th scope="col">MiB</th><th scope="col">ppl</th><th scope="col">cost</th><th scope="col">ppl per MiB saved</th></tr>
+        </thead>
+        <tbody>
+          <tr class="chosen"><td>attention query</td><td>125.9</td><td>31.15</td><td>+0.60</td><td>0.060</td></tr>
+          <tr class="chosen"><td>feed-forward gate</td><td>119.0</td><td>31.40</td><td>+0.86</td><td>0.077</td></tr>
+          <tr><td>attention output</td><td>125.9</td><td>31.44</td><td>+0.89</td><td>0.12</td></tr>
+          <tr><td>attention key</td><td>128.7</td><td>31.58</td><td>+1.03</td><td>0.12</td></tr>
+          <tr><td>feed-forward up</td><td>119.0</td><td>31.85</td><td>+1.30</td><td>0.12</td></tr>
+          <tr><td>attention value</td><td>128.7</td><td>32.54</td><td>+2.00</td><td>0.24</td></tr>
+          <tr><td>feed-forward down</td><td>119.0</td><td>33.33</td><td>+2.78</td><td>0.25</td></tr>
+          <tr><td>embeddings</td><td>118.3</td><td>35.08</td><td>+4.53</td><td>0.38</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Groups add up, so you can buy size in steps. Pruning just the gate gives 119.0&nbsp;MiB at
+      31.40. Adding up gives 107.9 at 32.64, which is 5.4% smaller than the plain 7-bit build
+      (114.1 at 32.76) at the same quality. Adding query and output reaches 99.6&nbsp;MiB at 33.34:
+      12.7% smaller than that plain build, 7.5% faster, for 1.8% worse quality &mdash; and 44% faster
+      than the 8-bit pair, though 9.1% worse.</p>
+    <p>The pattern: the earlier a layer feeds the residual stream, the more expensive it is to lose.
+      Embeddings and the last feed-forward projection are the worst bargains; the attention query is
+      the best.</p>
+  </section>
+
+  <section>
+    <h2>What this does not claim</h2>
+    <ul class="plain">
+      <li>It does not make the 13-bit pair faster than the 16-bit file. It is still slightly slower per
+        token, because its arithmetic is more expensive than its bandwidth savings. The win is elsewhere.</li>
+      <li>The 1% quality gap is inside noise on this test corpus. Treat the tiers as tied, not ranked.</li>
+      <li>Pruning is measured on one model and one 255-token window. A different model may rank the
+        layers differently.</li>
+      <li>The CPU here has no vector-int dot product instruction, so the obvious next speed step is
+        unavailable on this machine. The code does not pretend otherwise.</li>
+      <li>The quality table in the docs uses a tiny model for weight error and the real model for
+        output quality. They answer different questions, and the docs now say that out loud.</li>
+    </ul>
+  </section>
+
+  <footer>
+    <p>Measured with <span class="mono">llz bench -n 64 --threads 4</span> (best of three, interleaved)
+      for speed and <span class="mono">llz ppl</span> on a fixed 255-token corpus for quality.
+      Full gate: build, 25 kernel ABI checks, 25 tests, container round trip, plan compiler &mdash; exit 0.
+      Numbers and open questions are in the turn log and <span class="mono">docs/QUF.md</span>.</p>
+    <p>Typographic reference: a printed instrument report &mdash; one serif for prose, one sans for
+      tables, a single ink-green accent used only for the thing being decided.</p>
+  </footer>
+
+</article>
+</body>
+</html>

@@ -705,3 +705,27 @@ fn opencl_weight_fingerprint_separates_different_content() {
     // Different lengths with identical prefixes must not collide.
     assert_ne!(fingerprint(&a), fingerprint(&a[..a.len() - 1]));
 }
+
+#[test]
+fn a_looped_model_repeats_its_recurrent_blocks_in_the_plan() {
+    use crate::model::LoopShape;
+    // A plain model runs each stored block once, in order.
+    assert_eq!(LoopShape { n_loops: 1, n_in: 0, n_rec: 0 }.plan(3).unwrap(), vec![0, 1, 2]);
+
+    // Dory1.0-4B as its header declares it: 16 input blocks, 40 recurrent blocks
+    // run four times, 16 output blocks -- 72 stored, 192 applications.
+    let plan = LoopShape { n_loops: 4, n_in: 16, n_rec: 40 }.plan(72).unwrap();
+    assert_eq!(plan.len(), 192);
+    assert_eq!(plan[..17], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    for round in 0..4 {
+        assert_eq!(plan[16 + round * 40], 16, "round {round} starts at block 16");
+        assert_eq!(plan[16 + round * 40 + 39], 55, "round {round} ends at block 55");
+    }
+    assert_eq!(plan[176..180], [56, 57, 58, 59]);
+    assert_eq!(*plan.last().unwrap(), 71);
+
+    // Counts that cannot fit the stored blocks are an error, not a guess.
+    let err = LoopShape { n_loops: 2, n_in: 4, n_rec: 8 }.plan(10).unwrap_err();
+    assert!(err.contains("4 input + 8 recurrent blocks but stores 10"), "{err}");
+}
+

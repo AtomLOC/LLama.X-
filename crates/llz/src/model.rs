@@ -21,6 +21,27 @@ pub struct Config {
     pub n_ctx_train: usize,
     pub vocab: usize,
     pub head_dim: usize,
+    /// Qwen3-style per-head RMSNorm on Q and K, applied after the projections
+    /// and before RoPE. Detected by the tensor, not by the arch name, so a
+    /// converted file cannot silently lose it.
+    pub qk_norm: bool,
+    /// Rotate (x[i], x[i + head_dim/2]) instead of (x[2i], x[2i+1]). qwen2 and
+    /// qwen3 keep their q/k in the HF layout, so their GGUFs take the half-split
+    /// rotation; a llama file is permuted at conversion time and takes the
+    /// adjacent-pair one. Verified by measurement, not by assumption: on
+    /// Qwen3-0.6B, half-split scores 34.44 and adjacent 42.86 for the same 11
+    /// tokens.
+    pub rope_neox: bool,
+    /// Block applied at each step of the forward pass, in order. A plain model
+    /// is `0..n_layer`. A looped model (Dory and the other recurrent-block
+    /// designs) stores its repeated blocks once and names them here more than
+    /// once, so one block's weights are read from memory for every loop.
+    pub plan: Vec<u32>,
+    /// Distinct KV rows the plan needs. This equals `plan.len()`: a block that
+    /// runs twice attends over twice as much history, which is what the
+    /// `per_loop` cache mode asks for. A plain model is unaffected because its
+    /// plan is `0..n_layer`.
+    pub kv_slots: usize,
     pub rope_theta: f32,
     pub eps: f32,
     pub file_bytes: u64,
@@ -46,6 +67,9 @@ impl Config {
         let head_dim = u("attention.key_length").map(|v| v as usize).unwrap_or(n_embd / n_head);
         let rope_theta = g.f32(&key("rope.freq_base")).unwrap_or(10000.0);
         let eps = g.f32(&key("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5);
+        let qk_norm = g.tensor("blk.0.attn_q_norm.weight").is_some();
+        let rope_neox = arch.starts_with("qwen");
+        let plan = loop_plan(g, &key, n_layer)?;
         let vocab = g
             .tensor("token_embd.weight")
             .map(|t| t.rows())
@@ -79,6 +103,10 @@ impl Config {
             n_ctx_train,
             vocab,
             head_dim,
+            qk_norm,
+            rope_neox,
+            kv_slots: plan.len(),
+            plan,
             rope_theta,
             eps,
             file_bytes: g.bytes.len() as u64,
@@ -90,6 +118,59 @@ impl Config {
                 .or_else(|| g.u32("tokenizer.ggml.eot_token_id"))
                 .unwrap_or(2),
         })
+    }
+}
+
+/// Which stored block runs at each step of the forward pass.
+///
+/// A plain model is `0..n_layer`. A looped model (Dory and the other
+/// recurrent-block designs) stores its recurrent blocks once and runs them
+/// `num_loops` times, so the plan is the input blocks, then the recurrent group
+/// repeated, then the output blocks. One block's weights are read for every
+/// application; only the KV cache is per application, which is what the
+/// `per_loop` cache mode asks for.
+fn loop_plan(g: &Gguf, key: &dyn Fn(&str) -> String, n_layer: usize) -> Result<Vec<u32>, String> {
+    if let Some(mode) = g.str(&key("recurrent_kv_cache_mode")) {
+        if mode != "per_loop" {
+            return Err(format!(
+                "recurrent KV cache mode `{mode}` is not implemented (only `per_loop`)"
+            ));
+        }
+    }
+    let shape = LoopShape {
+        n_loops: g.u32(&key("num_loops")).unwrap_or(1).max(1) as usize,
+        n_in: g.u32(&key("input_layer_count")).unwrap_or(0) as usize,
+        n_rec: g.u32(&key("recurrent_layer_count")).unwrap_or(0) as usize,
+    };
+    shape.plan(n_layer)
+}
+
+/// The three counts a looped model declares, kept apart from the file so the
+/// arithmetic can be tested on its own.
+pub(crate) struct LoopShape {
+    pub n_loops: usize,
+    pub n_in: usize,
+    pub n_rec: usize,
+}
+
+impl LoopShape {
+    pub(crate) fn plan(&self, n_layer: usize) -> Result<Vec<u32>, String> {
+        let (n_loops, n_in, n_rec) = (self.n_loops.max(1), self.n_in, self.n_rec);
+        if n_loops == 1 && n_in == 0 && n_rec == 0 {
+            return Ok((0..n_layer as u32).collect());
+        }
+        let n_out = n_layer.checked_sub(n_in + n_rec).ok_or_else(|| {
+            format!(
+                "looped model declares {n_in} input + {n_rec} recurrent blocks but stores {n_layer}"
+            )
+        })?;
+        let mut plan = Vec::with_capacity(n_in + n_rec * n_loops + n_out);
+        plan.extend(0..n_in as u32);
+        for _ in 0..n_loops {
+            plan.extend(n_in as u32..(n_in + n_rec) as u32);
+        }
+        plan.extend((n_in + n_rec) as u32..n_layer as u32);
+        Ok(plan)
     }
 }
 
@@ -151,10 +232,20 @@ impl Model {
     pub fn load(path: &str, threads: usize) -> Result<Model, String> {
         let g = Gguf::open(path).map_err(|e| format!("{path}: {e}"))?;
         let cfg = Config::from_gguf(&g)?;
-        if cfg.arch != "llama" && cfg.arch != "llama3" && !cfg.arch.starts_with("llama") {
+        let llama_family = cfg.arch.starts_with("llama");
+        if !llama_family && cfg.arch != "qwen3" {
+            let loops = if cfg.plan.len() > cfg.n_layer {
+                format!(
+                    "; its loop plan ({} applications over {} stored blocks) is parsed, but the rest                      of the graph it runs is not implemented",
+                    cfg.plan.len(),
+                    cfg.n_layer
+                )
+            } else {
+                String::new()
+            };
             return Err(format!(
-                "architecture `{}` is not implemented yet (this build runs llama-family GGUF)",
-                cfg.arch
+                "architecture `{}` is not implemented yet (this build runs llama-family and qwen3 GGUF){}",
+                cfg.arch, loops
             ));
         }
         let mut tensors = HashMap::new();
@@ -175,9 +266,14 @@ impl Model {
                     continue;
                 };
                 let res_name = format!("{stem}{RES_SUFFIX}");
-                let res_info = g.tensor(&res_name).ok_or_else(|| {
-                    format!("QUF tensor `{stem}` has no residual stream `{res_name}`")
-                })?;
+                let Some(res_info) = g.tensor(&res_name) else {
+                    // Pruned: the container stores the base stream alone, so the
+                    // tensor is a plain block weight and decodes on the cheap
+                    // single-stream kernel.
+                    let t = Tensor::load(&g, info)?;
+                    tensors.insert(stem.to_string(), t);
+                    continue;
+                };
                 let b = Tensor::load(&g, info)?;
                 let r = Tensor::load(&g, res_info)?;
                 let scheme = Quf::from_pair(b.w.dtype(), r.w.dtype()).ok_or_else(|| {
@@ -574,7 +670,9 @@ impl Default for GenParams {
 
 impl Runner {
     pub fn new(model: Model, n_ctx: usize) -> Runner {
-        let n_layer = model.cfg.n_layer;
+        // KV rows are per application of a block, not per stored block: a looped
+        // model's repeated block attends over its own history each time round.
+        let n_layer = model.cfg.kv_slots;
         let n_head = model.cfg.n_head;
         let n_kv = model.cfg.n_head_kv;
         let n_embd = model.cfg.n_embd;
@@ -677,9 +775,9 @@ impl Runner {
         for c in self.kvq_v.iter() {
             kept_v += c.rows_kept();
         }
-        let f32_bytes = 2 * self.model.cfg.n_layer * self.n_ctx * self.kv_stride * 4;
+        let f32_bytes = 2 * self.model.cfg.kv_slots * self.n_ctx * self.kv_stride * 4;
         let (bstride, rstride) = self.kvq_k.first().map(KvIquf::strides).unwrap_or((0, 0));
-        let rows = 2 * self.model.cfg.n_layer * self.n_ctx;
+        let rows = 2 * self.model.cfg.kv_slots * self.n_ctx;
         let full_bytes = rows * (bstride + rstride) + idx_bytes;
         Some(KvReport {
             alloc_rows: self.n_ctx,
@@ -801,7 +899,9 @@ impl Runner {
                     .get(name)
                     .unwrap_or_else(|| panic!("model is missing tensor `{name}`"))
             };
-            for l in 0..cfg.n_layer {
+            // `l` is the stored block, `slot` is the application of it; a looped
+            // model repeats a block while each application keeps its own KV rows.
+            for (slot, &l) in cfg.plan.iter().enumerate() {
                 let p = |n: &str| format!("blk.{l}.{n}");
                 let qw = get(&p("attn_q.weight"));
                 let kw = get(&p("attn_k.weight"));
@@ -817,6 +917,18 @@ impl Runner {
                     let mut outs_b: [&mut [f32]; 3] = [&mut qb, &mut kb, &mut vb];
                     cpu.gemv_multi_pair_prepared(&[qw, kw, vw], &s.q8, &q8b, &mut outs_a, &mut outs_b);
                 }
+                if cfg.qk_norm {
+                    let qn = get(&p("attn_q_norm.weight")).row_f32(0);
+                    let kn = get(&p("attn_k_norm.weight")).row_f32(0);
+                    for h in 0..n_head {
+                        cpu.rmsnorm_inplace(&mut s.q[h * hd..(h + 1) * hd], &qn, eps);
+                        cpu.rmsnorm_inplace(&mut qb[h * hd..(h + 1) * hd], &qn, eps);
+                    }
+                    for h in 0..n_kv {
+                        cpu.rmsnorm_inplace(&mut s.k[h * hd..(h + 1) * hd], &kn, eps);
+                        cpu.rmsnorm_inplace(&mut kb[h * hd..(h + 1) * hd], &kn, eps);
+                    }
+                }
                 tick.mark(2); // qkv_gemv
 
                 let half = hd / 2;
@@ -830,6 +942,7 @@ impl Runner {
                     hd,
                     &self.rope_cos[r0..r0 + half],
                     &self.rope_sin[r0..r0 + half],
+                    cfg.rope_neox,
                 );
                 cpu.rope_apply(
                     &mut qb,
@@ -839,11 +952,12 @@ impl Runner {
                     hd,
                     &self.rope_cos[r1..r1 + half],
                     &self.rope_sin[r1..r1 + half],
+                    cfg.rope_neox,
                 );
                 tick.mark(3); // rope
 
                 {
-                    let (kc, vc) = (&mut self.kv_k[l], &mut self.kv_v[l]);
+                    let (kc, vc) = (&mut self.kv_k[slot], &mut self.kv_v[slot]);
                     if self.kv_head_major {
                         let hstride = self.n_ctx * hd;
                         for kvh in 0..n_kv {
@@ -876,8 +990,8 @@ impl Runner {
                     let (start, stride, head) = Self::kv_view(kv_head_major, n_ctx_hm, kv_stride_hm, kvh, hd);
                     cpu.attn_head(
                         &s.q[h * hd..(h + 1) * hd],
-                        &self.kv_k[l][start..],
-                        &self.kv_v[l][start..],
+                        &self.kv_k[slot][start..],
+                        &self.kv_v[slot][start..],
                         &mut s.attn[h * hd..(h + 1) * hd],
                         &mut s.scores,
                         pos0 + 1,
@@ -892,8 +1006,8 @@ impl Runner {
                     let (start, stride, head) = Self::kv_view(kv_head_major, n_ctx_hm, kv_stride_hm, kvh, hd);
                     cpu.attn_head(
                         &qb[h * hd..(h + 1) * hd],
-                        &self.kv_k[l][start..],
-                        &self.kv_v[l][start..],
+                        &self.kv_k[slot][start..],
+                        &self.kv_v[slot][start..],
                         &mut attnb[h * hd..(h + 1) * hd],
                         &mut s.scores,
                         pos1 + 1,
@@ -999,7 +1113,7 @@ impl Runner {
                     .get(name)
                     .unwrap_or_else(|| panic!("model is missing tensor `{name}`"))
             };
-            for l in 0..cfg.n_layer {
+            for (slot, &l) in cfg.plan.iter().enumerate() {
                 let p = |n: &str| format!("blk.{l}.{n}");
                 let qw = get(&p("attn_q.weight"));
                 let kw = get(&p("attn_k.weight"));
@@ -1018,6 +1132,16 @@ impl Runner {
                     cpu.gemv(kw, &s.xn, &mut s.k, &mut s.q8);
                     cpu.gemv(vw, &s.xn, &mut s.v, &mut s.q8);
                 }
+                if cfg.qk_norm {
+                    let qn = get(&p("attn_q_norm.weight")).row_f32(0);
+                    let kn = get(&p("attn_k_norm.weight")).row_f32(0);
+                    for h in 0..n_head {
+                        cpu.rmsnorm_inplace(&mut s.q[h * hd..(h + 1) * hd], &qn, eps);
+                    }
+                    for h in 0..n_kv {
+                        cpu.rmsnorm_inplace(&mut s.k[h * hd..(h + 1) * hd], &kn, eps);
+                    }
+                }
                 let half = hd / 2;
                 let r0 = pos * half;
                 tick.mark(2); // qkv_gemv
@@ -1029,15 +1153,16 @@ impl Runner {
                     hd,
                     &self.rope_cos[r0..r0 + half],
                     &self.rope_sin[r0..r0 + half],
+                    cfg.rope_neox,
                 );
                 tick.mark(3); // rope
 
                 if self.kv_iquf {
-                    self.kvq_k[l].write(pos, &s.k[..n_kv * hd]);
-                    self.kvq_v[l].write(pos, &s.v[..n_kv * hd]);
+                    self.kvq_k[slot].write(pos, &s.k[..n_kv * hd]);
+                    self.kvq_v[slot].write(pos, &s.v[..n_kv * hd]);
                 } else {
-                    let kc = &mut self.kv_k[l];
-                    let vc = &mut self.kv_v[l];
+                    let kc = &mut self.kv_k[slot];
+                    let vc = &mut self.kv_v[slot];
                     if self.kv_head_major {
                         let hstride = self.n_ctx * hd;
                         for kvh in 0..n_kv {
@@ -1060,12 +1185,12 @@ impl Runner {
                     if self.kv_iquf {
                         cpu.attn_head_iquf(
                             &s.q[h * hd..(h + 1) * hd],
-                            &self.kvq_k[l].base,
-                            &self.kvq_v[l].base,
-                            &self.kvq_k[l].res,
-                            &self.kvq_v[l].res,
-                            self.kvq_k[l].res_at(),
-                            self.kvq_v[l].res_at(),
+                            &self.kvq_k[slot].base,
+                            &self.kvq_v[slot].base,
+                            &self.kvq_k[slot].res,
+                            &self.kvq_v[slot].res,
+                            self.kvq_k[slot].res_at(),
+                            self.kvq_v[slot].res_at(),
                             self.kv_stride / 32,
                             &mut s.attn[h * hd..(h + 1) * hd],
                             &mut s.scores,
@@ -1078,8 +1203,8 @@ impl Runner {
                         let (start, stride, head) = Self::kv_view(kv_head_major, n_ctx_hm, kv_stride_hm, kvh, hd);
                         cpu.attn_head(
                             &s.q[h * hd..(h + 1) * hd],
-                            &self.kv_k[l][start..],
-                            &self.kv_v[l][start..],
+                            &self.kv_k[slot][start..],
+                            &self.kv_v[slot][start..],
                             &mut s.attn[h * hd..(h + 1) * hd],
                             &mut s.scores,
                             n_ctx_now,

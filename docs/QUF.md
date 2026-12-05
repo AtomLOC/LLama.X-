@@ -31,6 +31,11 @@ no other reader knows). They use the same 32-value block as Q4_0: an f16 scale
 and packed codes centred on the block's absmax, so the grid is `-2..1` for 2 bits
 and `-4..3` for 3 bits, matching the `-8` offset Q4_0 bakes into its nibbles.
 
+`llz quf build` defaults to `quf6`: 114.1 MiB for SmolLM-135M against
+`quf12r`'s 210.2, decodes 12% faster, and pays 1.9% ppl (30.8684 against 30.3046,
+i.e. roughly q8_0's quality at 83% of its bytes). `--scheme quf12r` restores the
+old fidelity-first default exactly; `--scheme f16` writes the reference GGUF.
+
 ## Container layout
 
 ```
@@ -89,37 +94,116 @@ Every pair reconstructs closer than the best single-format GGUF that stores no
 more bytes. `quf12` and `quf12r` also beat F16 while storing 19% fewer bytes:
 12 nominal bits land between F16's 11-bit mantissa and true lossless.
 
+Weight error is not the metric that decides a model, though, and the table above
+is weights only. At the model level `quf6` runs 2.84% weight RMSE and 30.8684 ppl
+against `quf12r`'s 30.3046 — +1.9% for 46% fewer bytes — so the pair degrades a
+model far more slowly than its per-block error suggests. The likely reason is that
+a residual's block-constant part acts as a per-row offset, which a dot product
+damps, where independent block noise would add variance; that is a hypothesis, and
+the model-level ladder in [Measured speed](#measured-speed) is the evidence. Do
+not compare a weight RMSE against a ppl difference.
+
 ## Measured speed
 
 SmolLM-135M (30L/9H/3KV, 576 embd), 4 threads, `llz bench -n 64`, best of 3.
-Sizes are the files as built from `smollm-135m-q8_0.gguf`:
+Sizes are the files as built from `smollm-135m-q8_0.gguf`. Every row below was
+re-measured interleaved in one session on one binary; per-run readings drift up
+to ~10% between sessions on this laptop, so compare rows inside the table, not
+against numbers quoted in older revisions.
 
-| file | bits/wt | MiB | decode tok/s | weight traffic |
+| file | bits/wt | MiB | ppl | decode tok/s |
 |---|---|---|---|---|
-| q4_0 GGUF | 4.50 | 87.5 | 223.5 | 19.6 GB/s |
-| q8_0 GGUF | 8.50 | 138.1 | 177.0 | 25.6 GB/s |
-| **quf6** | 7.00 | 114.1 | 144.3 | 17.3 GB/s |
-| **quf12r** | 13.00 | 210.2 | 125.4 | 27.7 GB/s |
-| f16 GGUF | 16.00 | 258.3 | 133.9 | 36.3 GB/s |
-| **quf12r `--quf-base`** | 4.50 | 72.1 used | **237.3** | 17.8 GB/s |
+| q4_0 GGUF | 4.50 | 87.5 | 39.1137 | 238.6 |
+| **quf6** | 7.00 | 114.1 | **30.8684** | 137.9 |
+| **quf6r** | 7.00 | 114.1 | 32.7648 | 147.2 |
+| q8_0 GGUF | 8.50 | 138.1 | 30.3760 | 191.0 |
+| **qufl7** | 8.00 | 130.1 | 30.9035 | 105.7 |
+| **qufl7r** | 8.00 | 130.1 | 30.5494 | 109.7 |
+| **quf12r** | 13.00 | 210.2 | 30.3046 | 123.3 |
+| f16 GGUF | 16.00 | 258.3 | 30.1189 | 121.0 |
+| **quf12r `--quf-base`** | 4.50 | 72.1 used | 45.1137 | 237.3 |
+
+The last row is the base stream alone (`--quf-base`), and it is *worse* than the
+plain q4_0 GGUF above: 45.11 against 39.11. A QUF base is a Q4_0 quantization of the
+already-q8_0 source, so skipping the residual means quantizing twice; `quf6`'s base
+alone measures 44.74 and `qufl7r`'s 44.77. Read `--quf-base` as a speed ceiling
+(237 tok/s), not a quality tier. The 45.11 vs 44.74 gap between the two artifacts is
+unexplained — their bases should be byte-identical — and is listed as an open thread.
+
+ppl is `llz ppl <file> --text <ppl-corpus2.txt>`, 255 tokens, ctx 256, kv f32, and
+every artifact was rebuilt from `smollm-135m-q8_0.gguf` by this binary. That matters:
+the `quf6` figure of 39.6628 quoted in earlier revisions was measured on a container
+built by the pre-fix encoder (md5 `640A9A4D…`, dated 2026-11-14). A HEAD rebuild of
+the same scheme is md5 `7EA06B19…` and scores 30.8684. A `.quf` file is a build
+output, not a source: rebuild it after upgrading, or the ppl you measure is the ppl
+of the old encoder. All other schemes reproduce exactly across the two artifact sets,
+so this is one stale file, not a general bench effect.
 
 What that says, plainly:
 
-- **The pair is not faster than F16 on this CPU.** It moves 19% fewer bytes but
-  decodes 6% slower, because 13 bits/weight of integer dot products is
-  ALU-bound at ~27 GB/s while F16's `vcvtph2ps`+FMA kernel is bandwidth-bound at
-  36 GB/s. The pair already beats the standalone Q8_0 kernel per byte (27.7 vs
-  25.6 GB/s) by sharing activation reads; there is no more headroom without
-  AVX-VNNI (`vpdpbusd`). That is not caution for its own sake: CPUID.7.0:EAX[4]
-  is 0 on this part and a VEX-encoded `vpdpbusd` faults with SIGILL, even though
-  Rust's `is_x86_feature_detected!("avxvnni")` reports true. `llz devices` no
-  longer lists the flag, and any future VNNI kernel must gate on the CPUID bit
-  itself.
-- **The base-only path is 1.77x faster than F16** at Q4 quality, from the same
-  file that also holds the 12-bit weights. That is the speed story: one artifact,
-  two operating points, no requantization.
-- `quf6` at 7.0 bits/weight is 17% smaller than Q8_0 and 5x worse on error, which
-  is what 6 bits should look like; it is not a replacement for 8-bit.
+- **The wide quantizer belongs on the base.** `quf6` (q4_0 base + q2_0 residual,
+  28 B/block) reaches 30.8684 ppl where `quf6r` (q2_0 base + q4_0 residual, the
+  same 28 B/block) reaches 32.7648. A coarse base sets an error floor the residual
+  cannot lift, because the residual is quantized against the base's error, not
+  against the source. The same ordering holds at 8 bits: `qufl7` 30.9035 (q3_0
+  base) against `qufl7r` 30.5494 (q4_0 base).
+- **`quf6` is the shipped default, and it is smaller and faster than the 8-bit
+  pair at a quality tie.** 114.1 MiB at 137.9 tok/s against `qufl7r`'s 130.1 MiB
+  at 109.7 tok/s: 12.3% smaller, 25.7% faster, 30.8684 ppl against 30.5494 (+1.0%,
+  inside the ~±0.3 ppl sampling error of the 255-token corpus). It also beats the
+  `qufl7` row on both size and error, at the same nominal 7 bits.
+- **The pair is not faster than F16 on this CPU.** `quf12r` moves 19% fewer bytes
+  than f16 but decodes 2% slower, because 13 bits/weight of integer dot products
+  is ALU-bound while F16's `vcvtph2ps`+FMA kernel is bandwidth-bound. Its own
+  base-only path (`--quf-base`) runs 237.3 tok/s, 1.96x f16, on the same file — one
+  artifact, two operating points, no requantization. Its quality there is the base
+  stream alone (45.11 ppl, see the table note), so it is a speed ceiling, not a free
+  tier. There is no more headroom in the 13-bit kernel without AVX-VNNI (`vpdpbusd`),
+  and that is not caution for its own sake: CPUID.7.0:EAX[4] is 0 on this part and a VEX-encoded
+  `vpdpbusd` faults with SIGILL, even though Rust's
+  `is_x86_feature_detected!("avxvnni")` reports true. `llz devices` no longer lists
+  the flag, and any future VNNI kernel must gate on the CPUID bit itself.
+
+## Choosing which residual to keep
+
+`llz quf build <src> -o <out> --scheme <s> --prune <names>` stores a matching 2-D
+tensor as its base stream alone (`res_dtype = 0xFFFFFFFF`). Names are
+comma-separated case-sensitive substrings; prefix one with `=` for an exact
+match (`--prune =blk.3.ffn_gate.weight`). A pruned tensor is a plain
+Q4_0/Q3_0/... weight, so it decodes on the single-stream kernel with no residual
+bytes to move. The build prints the result, e.g.
+`138.1 MiB -> 128.6 MiB (-6.9%)`.
+
+Measured on SmolLM-135M from `qufl7r` (130.1 MiB, ppl 30.5494), leaving one
+group out at a time. `Δppl` is the quality given up; the last column is what that
+costs per MiB saved, and lower is a better prune:
+
+| pruned group | MiB | ppl | Δppl | ppl/MiB |
+|---|---|---|---|---|
+| `ffn_gate` | 119.0 | 31.4049 | +0.856 | **0.077** |
+| `ffn_up` | 119.0 | 31.8502 | +1.30 | 0.117 |
+| `ffn_down` | 119.0 | 33.3330 | +2.78 | 0.25 |
+| `attn_q` | 125.9 | 31.1450 | +0.60 | 0.060 |
+| `attn_k` | 128.7 | 31.5782 | +1.03 | 0.12 |
+| `attn_v` | 128.7 | 32.5445 | +2.00 | 0.24 |
+| `attn_output` | 125.9 | 31.4408 | +0.89 | 0.12 |
+| `token_embd`/`output` | 118.3 | 35.0773 | +4.53 | 0.38 |
+
+Groups are close to additive, so a set costs about the sum of its rows:
+
+| set | MiB | ppl | decode tok/s |
+|---|---|---|---|
+| `p1` = ffn_gate | 119.0 | 31.4049 | 119.5 |
+| `p2` = ffn_gate,ffn_up | 107.9 | 32.6360 | 139.4 |
+| `p3` = p2 + attn_q | 103.8 | 32.9343 | 145.7 |
+| `p4` = p3 + attn_output | 99.6 | 33.3411 | 158.2 |
+
+`p2` is 5.4% smaller than uniform `quf6r` (114.1 MiB, 32.7648 ppl) at the same
+quality. `p4` is 12.7% smaller than `quf6r` and 7.5% faster, at 1.8% worse ppl —
+because two thirds of the FFN now runs on the single-stream kernel. Pruning is a
+per-tensor allocation decision, not a format change: a pruned tensor reads back
+as a normal GGUF weight, so an older file and a pruned one differ only in which
+kernels they touch.
 
 Quality and speed were measured on different files (F32 truth for error, a real
 135M model for tokens/s) because the repository has no F32 copy of SmolLM; the

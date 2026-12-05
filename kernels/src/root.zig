@@ -161,6 +161,8 @@ export fn llz_softmax(x: [*]f32, n: usize) callconv(.c) void {
     ops.softmaxInplace(x, n);
 }
 
+/// `neox` selects the half-split rotation instead of the adjacent-pair one;
+/// a qwen2/qwen3 file keeps its q/k in the HF order, a llama file does not.
 export fn llz_rope_apply(
     q: [*]f32,
     k: [*]f32,
@@ -169,9 +171,15 @@ export fn llz_rope_apply(
     head_dim: usize,
     cos: [*]const f32,
     sin: [*]const f32,
+    neox: u32,
 ) callconv(.c) void {
-    ops.ropeApply(q, n_head, head_dim, cos, sin);
-    ops.ropeApply(k, n_kv, head_dim, cos, sin);
+    if (neox != 0) {
+        ops.ropeApplyNeox(q, n_head, head_dim, cos, sin);
+        ops.ropeApplyNeox(k, n_kv, head_dim, cos, sin);
+    } else {
+        ops.ropeApply(q, n_head, head_dim, cos, sin);
+        ops.ropeApply(k, n_kv, head_dim, cos, sin);
+    }
 }
 
 export fn llz_silu_mul(gate: [*]f32, up: [*]const f32, out: [*]f32, n: usize) callconv(.c) void {

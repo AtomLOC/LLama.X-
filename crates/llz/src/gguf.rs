@@ -98,6 +98,16 @@ impl DType {
     }
 
     /// Bytes per element, or bytes per 32-element block for the block formats.
+    /// Bytes per scalar element for dense float types.
+    /// Block formats return 1; use row_bytes for exact storage accounting.
+    pub fn element_bytes(&self) -> usize {
+        match self {
+            DType::F32 => 4,
+            DType::F16 | DType::Bf16 => 2,
+            _ => 1,
+        }
+    }
+
     pub fn row_bytes(&self, n: usize) -> usize {
         match self {
             DType::F32 => n * 4,
@@ -236,6 +246,76 @@ impl Value {
             _ => None,
         }
     }
+
+    /// GGUF metadata type id for this value.
+    pub fn gguf_type(&self) -> u32 {
+        match self {
+            Value::U8(_) => 0,
+            Value::I8(_) => 1,
+            Value::U16(_) => 2,
+            Value::I16(_) => 3,
+            Value::U32(_) => 4,
+            Value::I32(_) => 5,
+            Value::F32(_) => 6,
+            Value::Bool(_) => 7,
+            Value::Str(_) => 8,
+            Value::Array(_) => 9,
+            Value::U64(_) => 10,
+            Value::I64(_) => 11,
+            Value::F64(_) => 12,
+        }
+    }
+}
+
+/// Write a GGUF string: u64 byte length + utf8 bytes.
+pub fn put_gguf_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// Serialize one GGUF metadata value (type tag + payload).
+pub fn write_gguf_value(out: &mut Vec<u8>, v: &Value) -> Result<(), String> {
+    out.extend_from_slice(&v.gguf_type().to_le_bytes());
+    write_gguf_value_payload(out, v)
+}
+
+fn write_gguf_value_payload(out: &mut Vec<u8>, v: &Value) -> Result<(), String> {
+    match v {
+        Value::U8(x) => out.push(*x),
+        Value::I8(x) => out.push(*x as u8),
+        Value::U16(x) => out.extend_from_slice(&x.to_le_bytes()),
+        Value::I16(x) => out.extend_from_slice(&x.to_le_bytes()),
+        Value::U32(x) => out.extend_from_slice(&x.to_le_bytes()),
+        Value::I32(x) => out.extend_from_slice(&x.to_le_bytes()),
+        Value::F32(x) => out.extend_from_slice(&x.to_le_bytes()),
+        Value::Bool(x) => out.push(if *x { 1 } else { 0 }),
+        Value::Str(s) => put_gguf_str(out, s),
+        Value::U64(x) => out.extend_from_slice(&x.to_le_bytes()),
+        Value::I64(x) => out.extend_from_slice(&x.to_le_bytes()),
+        Value::F64(x) => out.extend_from_slice(&x.to_le_bytes()),
+        Value::Array(a) => {
+            let elem_ty = a.first().map(|e| e.gguf_type()).unwrap_or(0);
+            // GGUF arrays are homogeneous; reject mixed types instead of writing
+            // a file readers will misparse.
+            for e in a {
+                if e.gguf_type() != elem_ty {
+                    return Err("mixed-type GGUF array cannot be serialized".to_string());
+                }
+            }
+            out.extend_from_slice(&elem_ty.to_le_bytes());
+            out.extend_from_slice(&(a.len() as u64).to_le_bytes());
+            for e in a {
+                write_gguf_value_payload(out, e)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write one GGUF KV pair: key string, value type, value payload.
+pub fn write_gguf_kv(out: &mut Vec<u8>, key: &str, v: &Value) -> Result<(), String> {
+    put_gguf_str(out, key);
+    write_gguf_value(out, v)
 }
 
 #[derive(Debug, Clone)]

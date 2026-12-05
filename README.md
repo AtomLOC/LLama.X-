@@ -177,7 +177,9 @@ bytes. Q2_0 and Q3_0 are new low-bit blocks (GGUF ids 40/41) on the same
 32-value grid as Q4_0.
 
 ```bash
-build/llz.exe quf build models/smollm-135m-q8_0.gguf -o m.quf --scheme quf12r
+build/llz.exe quf build models/smollm-135m-q8_0.gguf -o m.quf   # default quf6
+build/llz.exe quf build models/smollm-135m-q8_0.gguf -o m.quf --scheme quf12r  # fidelity-first
+build/llz.exe quf build models/smollm-135m-q8_0.gguf -o m.quf --prune ffn_gate,ffn_up
 build/llz.exe quf eval  models/stories260K.gguf      # quality vs normal GGUFs
 build/llz.exe run m.quf -p "The capital of France is"
 build/llz.exe run m.quf -p "..." --quf-base        # skip the residual: base speed
@@ -199,14 +201,26 @@ error is measured against real weights):
 Every pair reconstructs closer than the best normal GGUF that stores no more
 bytes, and `quf12`/`quf12r` also beat F16 while being 19% smaller.
 
-**Speed** (SmolLM-135M, 4 threads, best of 3): `quf12r` decodes 125.4 tok/s at
-210 MiB against F16's 133.9 tok/s at 258 MiB — fewer bytes, 6% slower, because 13
-bits/weight of integer dots is ALU-bound (~27 GB/s) where F16's convert+FMA kernel
-is bandwidth-bound (~36 GB/s). Its base-only path runs **237.3 tok/s**, 1.77x
-F16, at Q4 quality. `quf6` at 7.0 bits/weight runs 144.3 tok/s against Q8_0's
-177.0, 17% smaller and 5x worse on error — a 6-bit point, not an 8-bit one.
+**Speed** (SmolLM-135M, 4 threads, best of 3, one interleaved session): `quf6` is
+the default and decodes **137.9 tok/s** at 114.1 MiB, against `qufl7r`'s 109.7 at
+130.1 — 12.3% smaller and 25.7% faster at 30.8684 ppl against 30.5494 (+1.0%,
+inside the corpus's ~±0.3 sampling error). `quf12r` decodes 123.3 tok/s at 210 MiB
+against F16's 121.0 at 258 MiB: fewer bytes but 2% slower, because 13 bits/weight
+of integer dots is ALU-bound where F16's convert+FMA kernel is bandwidth-bound.
+Its base-only path runs **237.3 tok/s**, 1.96x F16, on the same file — but at the base
+stream's own 45.11 ppl, worse than the plain q4_0 GGUF's 39.11, because a QUF base is
+a Q4_0 of the already-q8_0 source. A speed ceiling, not a free tier. Q8_0 runs 191.0.
+
+`--prune name1,name2` stores matching 2-D tensors as their base stream alone: they
+read back as plain Q4_0 weights on the single-stream kernel, so the file shrinks
+and those layers speed up. Measured on SmolLM-135M from `qufl7r`, the cost per
+MiB saved runs from 0.077 ppl/MiB (`ffn_gate`) to 0.38 (`token_embd`/`output`);
+`--prune ffn_gate,ffn_up` lands 107.9 MiB at 32.6360 ppl, 5.4% smaller than uniform
+`quf6r` (114.1 MiB, 32.7648) at the same quality. The full sensitivity table is
+in [docs/QUF.md](docs/QUF.md).
 
 Details, container layout and the full tables: [docs/QUF.md](docs/QUF.md).
+A plain-English walk-through of the same numbers, no code: [docs/QUF-explained.html](docs/QUF-explained.html).
 
 ## Quick start
 
@@ -285,8 +299,13 @@ activation-quantization pass instead of re-quantizing per matrix.
   `Q5_K_M`, `Q6_K`, ...) are parsed but refused with a clear error, so most
   large community models will not load yet. This is the biggest gap to
   llama.cpp.
-- **Architectures**: `llama` family only (LLaMA 1/2/3 layout, TinyLlama,
-  SmolLM, stories). No MoE, no MLA, no Phi/Gemma/Qwen-specific graphs.
+- **Architectures**: `llama` family (LLaMA 1/2/3 layout, TinyLlama, SmolLM,
+  stories) and `qwen3` (per-head Q/K RMSNorm plus NeoX half-split RoPE). A looped
+  header (`num_loops`, `input_layer_count`, `recurrent_layer_count`, per-loop KV)
+  runs its plan: the recurrent block group is applied repeatedly, each application
+  with its own KV rows. `dory` is refused with the parts it still needs named
+  (nGPT scale vectors, gated attention, K-quant weights). No MoE, no MLA, no
+  Phi/Gemma graphs.
 - **Prefill runs two tokens per pass, not a batched GEMM.** Weights are read once
   for a pair of prompt tokens instead of once per token (+80% prefill at 512
   tokens, measured below), but a real batched GEMM would reuse them far more.
@@ -322,10 +341,15 @@ bash build.sh          # zig build test, cargo test, C ABI check, goose plan, bu
 
 - `zig build test` — kernel unit tests (Q4_0 round trip, RMSNorm, softmax).
 - `cargo test` — GGUF header/tensor parsing, JSON round trip, f16 conversion,
-  quantized GEMV against a dequantized reference, sampler determinism, and the
-  parser-recursion and QUF-rebuild regressions.
-- `build/abi_check.exe` — 11 checks across the whole C ABI (quantization round
-  trips, GEMV identity, RMSNorm, softmax, SiLU, RoPE, attention, argmax).
+  quantized GEMV against a dequantized reference, sampler determinism, the loop
+  plan of a repeated block group, and the parser-recursion and QUF-rebuild
+  regressions.
+- `build/abi_check.exe` — 26 checks across the whole C ABI (quantization round
+  trips, GEMV identity, RMSNorm, softmax, SiLU, both RoPE conventions, attention,
+  argmax).
+- A looped model is generated twice, once with `num_loops` and once with the
+  repeated blocks stored out in full, and the two must print identical logits:
+  `top5: 286:0.658332 ...` with `checksum: 0.01314997`.
 - `goose check goose/plan.goose` + a real run against a GGUF.
 
 Two tools exist for the work `build.sh` does not do:

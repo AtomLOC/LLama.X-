@@ -42,6 +42,19 @@ step "quf container round trip"
 "$BUILD/llz.exe" run "$BUILD/tiny.quf" -p "the" -n 4 --temp 0 2>/dev/null | tail -n 1
 "$BUILD/llz.exe" run "$BUILD/tiny.quf" -p "the" -n 4 --temp 0 --quf-base 2>/dev/null | tail -n 1
 
+step "looped model (one stored block set, many applications)"
+python tools/make_tiny_gguf.py "$BUILD/loop.gguf" --loop 1,2,1,3 --quant f32 | sed -n '1p'
+python tools/make_tiny_gguf.py "$BUILD/unroll.gguf" --loop 1,2,1,3 --quant f32 --unroll | sed -n '1p'
+"$BUILD/llz.exe" logits "$BUILD/loop.gguf" --ids 5,6,7 > "$BUILD/l1.txt"
+"$BUILD/llz.exe" logits "$BUILD/unroll.gguf" --ids 5,6,7 > "$BUILD/l2.txt"
+if cmp -s "$BUILD/l1.txt" "$BUILD/l2.txt"; then
+    echo "looped twin matches unrolled: $(tail -n 1 "$BUILD/l1.txt")"
+else
+    diff "$BUILD/l1.txt" "$BUILD/l2.txt" || true
+    echo "FAIL: a looped model must give the same logits as its unrolled twin"
+    exit 1
+fi
+
 step "goose plan compiler (JIT) and runtime"
 if [ -x "$GOOSE" ]; then
     "$GOOSE" run goose/plan.goose -- models/tiny-q4_0.gguf --out "$BUILD/plan.json"

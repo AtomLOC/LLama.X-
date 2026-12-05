@@ -19,6 +19,10 @@ pub struct Tokenizer {
     pub add_bos: bool,
     pub add_space_prefix: bool,
     pub model: String,
+    /// Control / user-defined pieces the text may spell directly, longest
+    /// first. Greedy byte-level matching otherwise splits `<|im_end|>` into
+    /// ordinary pieces (`?<`, `|i`, ...), which changes the prompt ids.
+    specials: Vec<(String, u32)>,
 }
 
 impl Tokenizer {
@@ -48,6 +52,14 @@ impl Tokenizer {
             piece_to_id.entry(p.clone()).or_insert(i as u32);
         }
 
+        let mut specials: Vec<(String, u32)> = id_to_piece
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| !p.is_empty() && matches!(types.get(*i), Some(&t) if t == TYPE_CONTROL || t == 4))
+            .map(|(i, p)| (p.clone(), i as u32))
+            .collect();
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
         let bos = g.u32("tokenizer.ggml.bos_token_id").unwrap_or(1);
         let eos = g
             .u32("tokenizer.ggml.eos_token_id")
@@ -63,6 +75,7 @@ impl Tokenizer {
             add_bos: g.get("tokenizer.ggml.add_bos_token").and_then(|v| v.as_bool()).unwrap_or(true),
             add_space_prefix: true,
             model,
+            specials,
         })
     }
 
@@ -81,6 +94,35 @@ impl Tokenizer {
     }
 
     pub fn encode(&self, text: &str, out: &mut Vec<u32>) {
+        if self.specials.is_empty() {
+            self.encode_raw(text, out, self.add_bos);
+            return;
+        }
+        let mut tmp: Vec<u32> = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            if let Some((piece, id)) = self.specials.iter().find(|(p, _)| rest.starts_with(p.as_str())) {
+                tmp.push(*id);
+                rest = &rest[piece.len()..];
+                continue;
+            }
+            let cut = self
+                .specials
+                .iter()
+                .filter_map(|(p, _)| rest.find(p.as_str()))
+                .min()
+                .unwrap_or(rest.len());
+            let (span, tail) = rest.split_at(cut);
+            self.encode_raw(span, &mut tmp, false);
+            rest = tail;
+        }
+        if self.add_bos {
+            tmp.insert(0, self.bos);
+        }
+        out.extend(tmp);
+    }
+
+    fn encode_raw(&self, text: &str, out: &mut Vec<u32>, bos: bool) {
         if self.model == "gpt2" {
             self.encode_byte_level(text, out);
             return;
@@ -112,7 +154,7 @@ impl Tokenizer {
         if out.is_empty() {
             out.push(self.bos);
         }
-        if self.add_bos {
+        if bos {
             out.insert(0, self.bos);
         }
     }
@@ -219,9 +261,6 @@ impl Tokenizer {
         }
         if out.is_empty() {
             out.push(self.bos);
-        }
-        if self.add_bos {
-            out.insert(0, self.bos);
         }
     }
 
