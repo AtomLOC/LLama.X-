@@ -98,7 +98,7 @@ range, and the caller waits on a barrier. Work below `LLZ_PAR_THRESHOLD`
 (default 512K multiply-adds) stays single-threaded because waking the pool costs
 more than the arithmetic. `LLZ_PAR_THRESHOLD` is overridable for tuning.
 
-Measured behaviour on this machine: the pool helps on cache-resident matrices
+Measured behaviour: the pool helps on cache-resident matrices
 (22x over scalar at 36 MiB) but a 138 MiB Q8_0 model pass is DRAM-bound, so the
 end-to-end gain over one thread is ~10-15%.
 

@@ -1,8 +1,8 @@
 # Intel backends
 
-Everything below was enumerated on this machine: Intel Core 7 350 (6 cores,
-AVX2 + FMA + F16C, no AVX-VNNI), Intel Xe2 iGPU (16 EUs, OpenCL 3.0 NEO, Level Zero device
-0xfd80), Intel NPU (`Intel(R) AI Boost`, Level Zero device 0xfd3e).
+Everything below was enumerated on one AVX2 laptop: an Intel Core CPU (6 cores,
+AVX2 + FMA + F16C, no AVX-VNNI), an Intel Xe iGPU (16 EUs, OpenCL 3.0 NEO, Level Zero
+device 0xfd80) and an Intel NPU (Level Zero device 0xfd3e).
 
 ## CPU
 
