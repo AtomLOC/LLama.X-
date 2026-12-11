@@ -143,6 +143,10 @@ Noise notes that future measurement must respect:
 
 ## Perf reject list — do not retry
 
+- `umonitor`/`umwait` barrier waits (2026-12-11): cores do not wake on the line write on the
+  Core 7 350 under Windows; each round's tail went 9% → 32% (4 threads), 60%+ at 6.
+- Pinning the pool to the P-cores, and the EcoQoS opt-out (2026-12-11): no measurable change.
+
 - **GEMV batch width 4 (and by extension 8)**, at 1 thread (`09f2af1`) and at t4/t6 (`fba0bbe`):
   more activations per weight row lose to the pair's 2 — eight accumulators per weight row cost more
   than the further traffic cut returns. The pair is the batching optimum for this kernel structure.
@@ -207,6 +211,26 @@ Noise notes that future measurement must respect:
    footprint.
 
 ## Log — append only, newest first
+
+### 2026-12-11 — speed pass: mmap load, long prefetch, prompt lookup (cloud thread, measured on the user's box)
+- Changed: `gguf.rs` (`Blob`/`Bytes`/`Map`: the image is memory-mapped, weights borrow from it; a
+  helper thread holding its own `Arc` pages the file in), `tensor.rs` (block weights are `Bytes`),
+  `gemv.zig` (`PF_ROWS = 4`: prefetch 4 rows ahead in every GEMV kernel, was 2 blocks = 68 B),
+  `cpu.rs` (attention heads as pool tasks, guided `chunk_bounds`, `hybrid_cores` with the efficiency
+  class order fixed), `model.rs` (per-layer `Block` names/norms resolved once; prompt-lookup drafting
+  verified by `forward_pair(.., both_logits)`; paired paths gated on quantized weights).
+- Ran (Core 7 350 = **2P+4LPE**, not 4P+2LPE; interleaved, one session): load Qwen3-1.7B 2088 → 72 ms,
+  0.6B 701-795 → 91-96 ms; raw decode SmolLM 166 → 184, 0.6B 39.7 → 51.1, 1.7B 13.2 → 20.4 tok/s;
+  with lookup (default) 0.6B 70.5-81.4, 1.7B 31.8. Logits checksums and sampled text identical to
+  `6bbf532` on SmolLM, 0.6B, 1.7B Q8_0 and 1.7B quf12. `build.sh` exit 0, 26 tests, ABI OK.
+- Fixed on the way: any F32 model (stories260K, tiny-f32) panicked on a prompt of 2+ tokens
+  (`gemv_prepared needs a quantized tensor` from paired prefill).
+- Rejected, measured: pinning to P-cores, EcoQoS opt-out, `umwait` waits (round tail 9% → 32%),
+  longer spins, prefetch 0.5-1 KB or 16-32 rows. Clippy still reports 3 pre-existing items under the
+  newer toolchain (`Config::dtype`, `Runner::set_plan`, tokenizer `sort_by_key`); same on `6bbf532`.
+- Learned: the default thread count of 4 was an accident (it counted the 4 low-power cores as fast);
+  `fast + slow/2` keeps 4 here on purpose. Lookup's `bench` numbers are a best case (greedy from BOS
+  repeats); on a story prompt it rarely drafts.
 
 ### 2026-11-30 (4) — level0 discovery audited and hardened; the one unaudited backend file is now covered
 - Changed: `crates/llz/src/backend/level0.rs` — driver count clamped at 64, device count at 1024/driver,

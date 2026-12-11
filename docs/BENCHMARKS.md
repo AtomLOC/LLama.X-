@@ -48,6 +48,53 @@ Real GGUFs, decode with a short prompt:
 
 SmolLM-135M answers `The capital of France is` with `Paris.`
 
+## Speed pass, 2026-12: load, prefetch, lookup
+
+Core 7 350 (2 P-cores + 4 low-power E-cores, LPDDR5X-7467), Windows, builds
+interleaved round-robin in one session, `bench -n 64 --threads 4`. "Old" is commit
+`6bbf532`. Every row's logits and sampled text are identical to the old build.
+
+| model | load old -> new | raw decode old -> new | with lookup |
+|---|---|---|---|
+| SmolLM-135M Q8_0 | 113 -> 24 ms | 166 -> 184 tok/s | 190 tok/s |
+| Qwen3-0.6B Q8_0 | 701-795 -> 91-96 ms | 39.7 -> 51.1 tok/s | 70.5 tok/s |
+| Qwen3-1.7B Q8_0 | 2088 -> 72 ms | 13.2 -> 20.4 tok/s | 31.8 tok/s |
+| Qwen3-1.7B quf12 | 3261 -> 69 ms | 8.4 -> 10.1 tok/s | 11.3 tok/s |
+
+`llz run` on Qwen3-0.6B (temperature 0.8, story prompt, 128 tokens): 34-38 -> 47-53
+tok/s, where lookup rarely finds a draft.
+
+What moved, in order of effect:
+
+- **Load maps the file** (`MapViewOfFile` / `mmap`) instead of reading it and then
+  copying every tensor out of the read buffer; block weights borrow from the map.
+  A helper thread pages the file in behind the load, so the first prompt does not
+  pay the soft faults (Qwen3-0.6B first-prompt prefill stays at ~110 ms; 1.7B is
+  ~430 ms against ~270 ms, still far ahead end to end). `LLZ_NO_MMAP=1` reads instead.
+- **GEMV prefetch distance**: 4 rows ahead instead of 2 blocks (68 B). Single-thread
+  Q4_0 GEMV went from 17 to 24 GB/s; this is most of the raw decode gain.
+- **Prompt-lookup drafting** (default on, `--no-lookup` / `LLZ_NO_LOOKUP=1` off):
+  when the last 3 (else 2) tokens occurred earlier, the token that followed them is
+  verified alongside the real next token in one paired pass. Sampling, `recent` and
+  RNG draws are the same as the one-token loop, so the output is identical. A gate
+  drafts only while `(1 + p_accept) * t_single > t_pair`, measured as it runs.
+- **Attention runs across heads in the pool** instead of head by head on the
+  calling thread: 830 -> 710 us/step for SmolLM at 256 tokens, more at long context.
+- Guided chunking (big chunks first), per-layer tensor names and norms resolved
+  once instead of per token, and the hybrid-core count fixed: Windows' efficiency
+  class is higher for faster cores, and the old code had it backwards, so it took
+  the 4 low-power cores of a 2P+4LPE part for the fast ones.
+
+Tried and dropped, measured: pinning the pool to the P-cores (no change), opting out
+of EcoQoS (no change), `umonitor`/`umwait` waits (tail of each round 9% -> 32%;
+the cores do not wake on the line write here), longer spins (worse: on this
+power-limited part a spinning core takes clock headroom from the streaming ones),
+prefetch distances of 512 B-1 KB or 16-32 rows (slower).
+
+Where it stops: a plain 4-thread read of a 512 MB buffer runs at 41-48 GB/s; raw
+Qwen3-0.6B decode now moves ~33 GB/s, and each GEMV round still spends ~10% of its
+time waiting for the slowest core.
+
 ## Long context
 
 A decode step is not one workload: with a short prompt it is bound by weight
@@ -183,8 +230,9 @@ All read once at startup: `LLZ_PROFILE=1` prints the per-phase decode breakdown,
 `LLZ_SPIN` sets the pool's spin budget (default 100; at 20_000 an idle 6-thread pool
 burned 2.26x the CPU for the same tokens), `LLZ_CHUNKS` sets chunks per thread
 (default 4, measured best), `LLZ_PAR_THRESHOLD` sets the minimum work before a GEMV
-goes parallel, and `LLZ_NO_PAIR=1` forces the one-token-per-pass prefill path used
-to prove the paired path is bit-identical.
+goes parallel, `LLZ_NO_PAIR=1` forces the one-token-per-pass prefill path used
+to prove the paired path is bit-identical, `LLZ_NO_LOOKUP=1` turns prompt-lookup
+drafting off, and `LLZ_NO_MMAP=1` reads the model instead of mapping it.
 
 ## Reference numerics
 

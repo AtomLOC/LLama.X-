@@ -54,6 +54,22 @@ interleaved in a single session so the rows are comparable with each other:
 | Qwen3-1.7B (1.72B) | Q8_0 | 1749 MiB | 9.7-16.2 tok/s |
 | Qwen3-1.7B (1.72B) | quf12 | 2672 MiB | 5.4-9.7 tok/s |
 
+**Load and decode, before and after the 2026-12 speed pass** (same machine, same
+session, builds interleaved round-robin, `bench -n 64`, 4 threads; the old build is
+commit `6bbf532`):
+
+| model | load | raw decode | default decode |
+|---|---|---|---|
+| SmolLM-135M Q8_0 | 113 -> 24 ms | 166 -> 184 tok/s (+11%) | 163 -> 190 tok/s |
+| Qwen3-0.6B Q8_0 | 701-795 -> 91-96 ms | 39.7 -> 51.1 tok/s (+28%) | 36.6 -> 70.5 tok/s (+93%) |
+| Qwen3-1.7B Q8_0 | 2088 -> 72 ms | 13.2 -> 20.4 tok/s (+54%) | 13.2 -> 31.8 tok/s (+141%) |
+
+"Raw" is one token per pass (`--no-lookup`); "default" adds prompt-lookup drafting,
+whose gain depends on how repetitive the output is: `bench` decodes greedily from a
+single BOS token, and small models repeat themselves there, so read that column as a
+best case. On a free-form story prompt it barely triggers. The generated text is
+identical in every column. Details in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
 The ranges are the spread across three interleaved rounds, not a best-of: on a shared
 machine the same binary moved 67% between sessions. Built beside llama.cpp and run on
 the same SmolLM-135M files, this engine reaches 232 tok/s on Q4_0 and 181 tok/s on
@@ -147,10 +163,10 @@ bindings. No C or C++ touches compute, parsing, scheduling or glue.
 - **Prefill runs two tokens per pass, not a batched GEMM.** It reads the weights once
   for a pair instead of once per token (+80% at 512 prompt tokens), but a real GEMM
   would reuse them far better — that is where llama.cpp is furthest ahead.
-- **No `mmap`.** A model costs its file size in RAM.
 - **The iGPU and NPU do not execute the graph.** iGPU kernels are verified kernels,
   not an offload path; the NPU is inventoried only.
-- No grammar-constrained sampling, LoRA, speculative decoding or multimodal input.
+- No grammar-constrained sampling, LoRA, draft-model speculative decoding or
+  multimodal input. Prompt-lookup drafting is built in (see below).
 
 ## Layout
 

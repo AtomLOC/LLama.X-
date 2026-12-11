@@ -69,8 +69,8 @@ pub fn quf_kernels_sized(threads: usize, rows: usize, cols: usize) -> Vec<Kernel
         cols,
         w: Weight::Quf {
             scheme: Quf::Q12R,
-            base: Box::new(Weight::Q4_0(base)),
-            res: Box::new(Weight::Q8_0(res)),
+            base: Box::new(Weight::Q4_0(base.into())),
+            res: Box::new(Weight::Q8_0(res.into())),
         },
     };
     let flops = 2.0 * (rows as f64) * (cols as f64);
@@ -116,7 +116,7 @@ pub fn kernels_sized(threads: usize, with_gpu: bool, rows: usize, cols: usize) -
     let wf: Vec<f32> = (0..rows * cols).map(|_| rng(&mut seed)).collect();
     let x: Vec<f32> = (0..cols).map(|_| rng(&mut seed)).collect();
     let q4 = quantize_q4_0(&wf);
-    let t = Tensor { name: "bench".into(), rows, cols, w: Weight::Q4_0(q4.clone()) };
+    let t = Tensor { name: "bench".into(), rows, cols, w: Weight::Q4_0(q4.clone().into()) };
 
     let flops = 2.0 * (rows as f64) * (cols as f64);
     let mut out = Vec::new();
@@ -371,6 +371,11 @@ pub struct ModelBench {
     /// Prompt length the decode ran at, so a number can never be quoted without
     /// the context it was measured at.
     pub ctx_tokens: usize,
+    /// Wall time of `Model::load`: open, parse, and wire the weights.
+    pub load_ms: f64,
+    /// Prompt-lookup drafts verified during decode, and how many were accepted.
+    pub drafts: usize,
+    pub accepted: usize,
 }
 
 /// The load error is returned, not panicked: a corrupt model is an ordinary
@@ -381,9 +386,12 @@ pub fn model_bench(
     n_predict: usize,
     quf_base_only: bool,
     kv_iquf: bool,
+    lookup: bool,
     prompt_tokens: usize,
 ) -> Result<ModelBench, String> {
+    let t_load = Instant::now();
     let mut model = Model::load(path, threads)?;
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     model.kv_quant = kv_iquf;
     model.cpu.quf_base_only = quf_base_only;
     let quant = {
@@ -403,6 +411,7 @@ pub fn model_bench(
     let prompt_len = prompt_tokens.max(1);
     let n_ctx = prompt_len + n_predict + 8;
     let mut runner = Runner::new(model, n_ctx);
+    runner.lookup &= lookup;
     let prompt: Vec<u32> = vec![runner.model.cfg.bos; prompt_len];
     let gp = GenParams { max_tokens: n_predict, temp: 0.0, top_k: 1, top_p: 1.0, repeat_penalty: 1.0, seed: 7 };
     let (_, stats) = runner.generate(&prompt, &gp, |_| {});
@@ -417,6 +426,9 @@ pub fn model_bench(
         params,
         threads: runner.threads(),
         ctx_tokens: prompt_len,
+        load_ms,
+        drafts: stats.drafts,
+        accepted: stats.accepted,
         profile,
     })
 }

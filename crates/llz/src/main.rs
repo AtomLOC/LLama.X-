@@ -65,6 +65,8 @@ RUN OPTIONS:
       --kv-keep-k <err>     that threshold for K rows only (default 0.09)
       --kv-keep-v <err>     that threshold for V rows only (default 0.12)
       --no-stream           print only the final text
+      --no-lookup           one token per pass: turn off prompt-lookup drafting
+                            (the generated text is identical either way)
 ";
 
 fn main() {
@@ -475,6 +477,9 @@ fn cmd_run(args: &[String]) -> i32 {
     };
 
     let mut runner = Runner::new(model, n_ctx);
+    if has(args, "--no-lookup") {
+        runner.lookup = false;
+    }
     eprintln!("llz: loaded {} ({})", path, n_ctx);
     eprintln!("llz: plan {} ({} ops, device {}, threads {})", plan.source, plan.ops, plan.device, runner.threads());
     if stream {
@@ -499,12 +504,14 @@ fn cmd_run(args: &[String]) -> i32 {
         println!("{prompt_text}{text}");
     }
     eprintln!(
-        "llz: {} tokens | prefill {:.1} tok/s ({:.0} ms) | decode {:.2} tok/s ({:.0} ms) | {:.2}s",
+        "llz: {} tokens | prefill {:.1} tok/s ({:.0} ms) | decode {:.2} tok/s ({:.0} ms) | lookup {}/{} | {:.2}s",
         ids.len(),
         stats.prefill_tps(),
         stats.prefill_ms,
         stats.decode_tps(),
         stats.decode_ms,
+        stats.accepted,
+        stats.drafts,
         wall
     );
     0
@@ -611,6 +618,9 @@ fn run_one_model(
     };
 
     let mut runner = Runner::new(model, n_ctx);
+    if has(args, "--no-lookup") {
+        runner.lookup = false;
+    }
     let tok = runner.model.tok.clone();
     let mut text = String::new();
     let (_ids, stats) = runner.generate(&prompt_ids, &params, |id| {
@@ -785,6 +795,7 @@ fn cmd_bench(args: &[String]) -> i32 {
         n,
         has(args, "--quf-base"),
         has(args, "--kv-iquf"),
+        !has(args, "--no-lookup"),
         prompt_tokens,
     ) {
         Ok(r) => r,
@@ -797,6 +808,10 @@ fn cmd_bench(args: &[String]) -> i32 {
     println!("parameters {:.2}M", r.params as f64 / 1e6);
     println!("threads    {}", r.threads);
     println!("context    {} tokens", r.ctx_tokens);
+    println!("load       {:.1} ms", r.load_ms);
+    if r.drafts > 0 {
+        println!("lookup     {}/{} drafts accepted", r.accepted, r.drafts);
+    }
     println!(
         "prefill    {:.1} tok/s ({:.1} ms)",
         r.prefill_tps, r.prefill_ms

@@ -1,6 +1,8 @@
 //! Minimal GGUF reader (versions 2 and 3), the container format llama.cpp uses.
 
 use std::collections::HashMap;
+use std::ops::Deref;
+use std::sync::Arc;
 
 pub const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 /// QUF containers: the project's own file type. It keeps GGUF's metadata
@@ -500,7 +502,9 @@ pub struct Gguf {
     pub kv_end: usize,
     pub data_start: usize,
     pub alignment: usize,
-    pub bytes: Vec<u8>,
+    /// The whole image: memory-mapped from disk when `open` could map it,
+    /// otherwise read into memory. Weights borrow from it through [`Bytes`].
+    pub bytes: Arc<Blob>,
 }
 
 impl Gguf {
@@ -522,6 +526,24 @@ impl Gguf {
                 "{len} bytes is larger than the {MAX_BYTES}-byte model limit"
             ));
         }
+        // Map, don't read. Reading cost a full copy of the file into fresh
+        // pages and then a second copy per tensor; a map costs neither, the
+        // OS pages weights in on first touch, and repeated runs reuse the page
+        // cache. `LLZ_NO_MMAP=1` forces the old read path.
+        if std::env::var_os("LLZ_NO_MMAP").is_none() {
+            if let Some(map) = Map::open(path, len as usize) {
+                let blob = Arc::new(Blob::Mapped(map));
+                // The thread holds its own reference, so the mapping outlives
+                // the warm-up even if the model is dropped first.
+                let keep = Arc::clone(&blob);
+                std::thread::spawn(move || {
+                    if let Blob::Mapped(m) = &*keep {
+                        m.warm();
+                    }
+                });
+                return Gguf::parse_blob(blob);
+            }
+        }
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         Gguf::parse(bytes)
     }
@@ -531,6 +553,10 @@ impl Gguf {
     }
 
     pub fn parse(bytes: Vec<u8>) -> Result<Gguf, String> {
+        Gguf::parse_blob(Arc::new(Blob::Owned(bytes)))
+    }
+
+    fn parse_blob(bytes: Arc<Blob>) -> Result<Gguf, String> {
         if Gguf::is_quf(&bytes) {
             return Gguf::parse_quf(bytes);
         }
@@ -668,7 +694,7 @@ impl Gguf {
 
     /// Read a `.quf` image: header with the scheme, GGUF metadata, then one
     /// record per weight listing both streams.
-    fn parse_quf(bytes: Vec<u8>) -> Result<Gguf, String> {
+    fn parse_quf(bytes: Arc<Blob>) -> Result<Gguf, String> {
         if bytes.len() < QUF_HEADER_LEN {
             return Err("not a QUF file (truncated header)".into());
         }
@@ -762,6 +788,15 @@ impl Gguf {
         &self.bytes[start..start + len]
     }
 
+    /// The same bytes as [`Gguf::tensor_bytes`], as a shared handle that keeps
+    /// the image alive: weights hold these instead of copies.
+    pub fn tensor_data(&self, info: &TensorInfo) -> Bytes {
+        let start = self.data_start + info.offset as usize;
+        let len = info.dtype.row_bytes(info.cols()) * info.rows();
+        assert!(start + len <= self.bytes.len(), "tensor `{}` out of range", info.name);
+        Bytes { blob: Arc::clone(&self.bytes), off: start, len }
+    }
+
     pub fn arch(&self) -> &str {
         self.str("general.architecture").unwrap_or("unknown")
     }
@@ -773,6 +808,215 @@ impl Gguf {
         }
         m
     }
+}
+
+/// A model image: owned bytes, or a read-only file mapping.
+pub enum Blob {
+    Owned(Vec<u8>),
+    Mapped(Map),
+}
+
+impl Deref for Blob {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Blob::Owned(v) => v,
+            Blob::Mapped(m) => unsafe { std::slice::from_raw_parts(m.ptr, m.len) },
+        }
+    }
+}
+
+/// A byte range of a shared [`Blob`]. Cloning is a reference-count bump, so a
+/// weight can point into the mapped file instead of owning a copy.
+#[derive(Clone)]
+pub struct Bytes {
+    blob: Arc<Blob>,
+    off: usize,
+    len: usize,
+}
+
+impl From<Vec<u8>> for Bytes {
+    fn from(v: Vec<u8>) -> Bytes {
+        let len = v.len();
+        Bytes { blob: Arc::new(Blob::Owned(v)), off: 0, len }
+    }
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.blob[self.off..self.off + self.len]
+    }
+}
+
+/// Read-only mapping of a whole file. The file is not expected to change while
+/// a model is loaded (the same contract llama.cpp's mmap loader has).
+pub struct Map {
+    ptr: *const u8,
+    len: usize,
+}
+
+// The mapping is read-only and never remapped, so sharing it is sound.
+unsafe impl Send for Map {}
+unsafe impl Sync for Map {}
+
+impl Map {
+    /// `None` on any failure; the caller falls back to reading the file.
+    fn open(path: &str, len: usize) -> Option<Map> {
+        if len == 0 {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let ptr = sys::map(&file, len)?;
+        Some(Map { ptr, len })
+    }
+}
+
+impl Map {
+    /// Bring every page in and map it into the process: ask the OS to read
+    /// the file, then touch one byte per page in file order. Run on a helper
+    /// thread so `open` returns at once; tensors are stored roughly in the
+    /// order the first forward pass reads them, so the pass mostly finds its
+    /// pages ready instead of soft-faulting them itself (~0.1 s per GB on
+    /// Windows, which the first prompt used to pay).
+    fn warm(&self) {
+        sys::prefetch(self.ptr, self.len);
+        // Several touchers, each taking every n-th 1 MiB stripe, so the front of
+        // the file is still mapped first. One thread mapped a 1.8 GB model
+        // slower than the first prompt consumed it.
+        let n = 4usize;
+        const STRIPE: usize = 1 << 20;
+        let (base, len) = (self.ptr as usize, self.len);
+        std::thread::scope(|sc| {
+            for t in 0..n {
+                sc.spawn(move || {
+                    let mut sum = 0u8;
+                    let mut s0 = t * STRIPE;
+                    while s0 < len {
+                        let mut off = s0;
+                        while off < (s0 + STRIPE).min(len) {
+                            sum = sum.wrapping_add(unsafe { std::ptr::read_volatile((base as *const u8).add(off)) });
+                            off += 4096;
+                        }
+                        s0 += n * STRIPE;
+                    }
+                    std::hint::black_box(sum);
+                });
+            }
+        });
+    }
+}
+
+impl Drop for Map {
+    fn drop(&mut self) {
+        sys::unmap(self.ptr, self.len);
+    }
+}
+
+#[cfg(windows)]
+mod sys {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct MemRange {
+        addr: *mut c_void,
+        len: usize,
+    }
+
+    extern "system" {
+        fn CreateFileMappingW(
+            file: *mut c_void,
+            attrs: *mut c_void,
+            protect: u32,
+            max_hi: u32,
+            max_lo: u32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn MapViewOfFile(map: *mut c_void, access: u32, off_hi: u32, off_lo: u32, len: usize) -> *mut c_void;
+        fn UnmapViewOfFile(addr: *const c_void) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn PrefetchVirtualMemory(process: *mut c_void, n: usize, ranges: *const MemRange, flags: u32) -> i32;
+    }
+
+    const PAGE_READONLY: u32 = 0x02;
+    const FILE_MAP_READ: u32 = 0x04;
+
+    pub fn map(file: &std::fs::File, len: usize) -> Option<*const u8> {
+        unsafe {
+            let h = CreateFileMappingW(file.as_raw_handle(), std::ptr::null_mut(), PAGE_READONLY, 0, 0, std::ptr::null());
+            if h.is_null() {
+                return None;
+            }
+            let p = MapViewOfFile(h, FILE_MAP_READ, 0, 0, len);
+            // The view holds its own reference to the mapping object.
+            CloseHandle(h);
+            if p.is_null() {
+                return None;
+            }
+            Some(p as *const u8)
+        }
+    }
+
+    pub fn unmap(ptr: *const u8, _len: usize) {
+        unsafe {
+            UnmapViewOfFile(ptr as *const c_void);
+        }
+    }
+
+    /// Start reading the whole range from disk. A page brought in this way is
+    /// still soft-faulted into the process on first touch; `Map::warm` does
+    /// the touching.
+    pub fn prefetch(ptr: *const u8, len: usize) {
+        let r = MemRange { addr: ptr as *mut c_void, len };
+        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0) };
+    }
+}
+
+#[cfg(unix)]
+mod sys {
+    use std::ffi::c_void;
+    use std::os::unix::io::AsRawFd;
+
+    extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+        fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+    }
+
+    const PROT_READ: i32 = 1;
+    const MAP_PRIVATE: i32 = 2;
+    const MADV_WILLNEED: i32 = 3;
+
+    pub fn map(file: &std::fs::File, len: usize) -> Option<*const u8> {
+        unsafe {
+            let p = mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0);
+            if p.is_null() || p as isize == -1 {
+                return None;
+            }
+            Some(p as *const u8)
+        }
+    }
+
+    pub fn unmap(ptr: *const u8, len: usize) {
+        unsafe {
+            munmap(ptr as *mut c_void, len);
+        }
+    }
+
+    pub fn prefetch(ptr: *const u8, len: usize) {
+        unsafe { madvise(ptr as *mut c_void, len, MADV_WILLNEED) };
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+mod sys {
+    pub fn map(_file: &std::fs::File, _len: usize) -> Option<*const u8> {
+        None
+    }
+    pub fn unmap(_ptr: *const u8, _len: usize) {}
+    pub fn prefetch(_ptr: *const u8, _len: usize) {}
 }
 
 #[cfg(test)]

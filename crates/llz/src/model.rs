@@ -325,8 +325,6 @@ impl Model {
             .unwrap_or_else(|| panic!("model is missing tensor `{name}`"))
     }
 
-    // Introspection helper kept as part of the tensor-map API surface.
-    #[allow(dead_code)]
     pub fn has(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
     }
@@ -352,6 +350,8 @@ pub struct Scratch {
     up: Vec<f32>,
     ff: Vec<f32>,
     pub logits: Vec<f32>,
+    /// Logits of the second token of a verified draft pair.
+    logits_b: Vec<f32>,
     q8: Vec<u8>,
     scores: Vec<f32>,
     tok_emb: Vec<f32>,
@@ -363,6 +363,9 @@ pub struct Stats {
     pub prefill_ms: f64,
     pub decode_tokens: usize,
     pub decode_ms: f64,
+    /// Prompt-lookup drafts verified, and how many of them were accepted.
+    pub drafts: usize,
+    pub accepted: usize,
 }
 
 impl Stats {
@@ -562,6 +565,10 @@ pub struct Runner {
     /// `LLZ_NO_PAIR=1` to force the one-token-per-pass path, which is how the two
     /// are proven to produce identical logits.
     pair_prefill: bool,
+    /// Prompt-lookup decoding (see `generate`). On by default; the output is
+    /// identical either way, so `LLZ_NO_LOOKUP=1` / `--no-lookup` exist only
+    /// to measure it.
+    pub lookup: bool,
     pub s: Scratch,
     kv_stride: usize,
     /// f32 KV caches store `[head][position][head_dim]`, so one head's whole
@@ -575,8 +582,56 @@ pub struct Runner {
     kv_head_major: bool,
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
+    /// Per stored block: tensor names and f32 norm weights, resolved once.
+    /// Building them inside the step cost a `format!` per tensor and an
+    /// allocation per norm, per layer, per token.
+    blocks: Vec<Block>,
+    output_norm: Vec<f32>,
     /// Per-phase timings, collected only when `LLZ_PROFILE=1`.
     prof: Option<PhaseProfile>,
+}
+
+/// One stored block's tensor names and norm weights (see `Runner::blocks`).
+struct Block {
+    q: String,
+    k: String,
+    v: String,
+    o: String,
+    gate: String,
+    up: String,
+    down: String,
+    attn_norm: Vec<f32>,
+    ffn_norm: Vec<f32>,
+    /// Empty when the architecture has no QK-norm.
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+}
+
+impl Block {
+    fn new(m: &Model, l: usize) -> Block {
+        let name = |n: &str| format!("blk.{l}.{n}");
+        let norm = |n: &str| {
+            let key = name(n);
+            if m.has(&key) {
+                m.tensor(&key).row_f32(0)
+            } else {
+                Vec::new()
+            }
+        };
+        Block {
+            q: name("attn_q.weight"),
+            k: name("attn_k.weight"),
+            v: name("attn_v.weight"),
+            o: name("attn_output.weight"),
+            gate: name("ffn_gate.weight"),
+            up: name("ffn_up.weight"),
+            down: name("ffn_down.weight"),
+            attn_norm: norm("attn_norm.weight"),
+            ffn_norm: norm("ffn_norm.weight"),
+            q_norm: norm("attn_q_norm.weight"),
+            k_norm: norm("attn_k_norm.weight"),
+        }
+    }
 }
 
 /// Phases of one transformer step, in the order `forward` runs them.
@@ -668,6 +723,21 @@ impl Default for GenParams {
     }
 }
 
+/// Prompt-lookup draft: the token that followed the most recent earlier
+/// occurrence of the last three (else two) tokens of `hist`.
+fn draft(hist: &[u32]) -> Option<u32> {
+    for n in [3usize, 2] {
+        if hist.len() <= n {
+            continue;
+        }
+        let tail = &hist[hist.len() - n..];
+        if let Some(i) = (0..hist.len() - n).rev().find(|&i| &hist[i..i + n] == tail) {
+            return Some(hist[i + n]);
+        }
+    }
+    None
+}
+
 impl Runner {
     pub fn new(model: Model, n_ctx: usize) -> Runner {
         // KV rows are per application of a block, not per stored block: a looped
@@ -694,8 +764,10 @@ impl Runner {
             up: vec![0.0; ff],
             ff: vec![0.0; ff],
             logits: vec![0.0; vocab],
+            logits_b: vec![0.0; vocab],
             q8: vec![0u8; n_embd.max(ff).max(n_head * head_dim) / 32 * 34 + 64],
-            scores: vec![0.0; n_ctx],
+            // One row of scores per head, so heads can run in parallel.
+            scores: vec![0.0; n_ctx * n_head],
             tok_emb: vec![0.0; n_embd],
         };
         // One cos/sin table for the whole context: the kernel only reads it.
@@ -716,13 +788,26 @@ impl Runner {
         let model_quant = model.kv_quant;
         let keep_k = if model.kv_keep_k > 0.0 { Some(model.kv_keep_k) } else { None };
         let keep_v = if model.kv_keep_v > 0.0 { Some(model.kv_keep_v) } else { None };
+        let blocks: Vec<Block> = (0..model.cfg.n_layer).map(|l| Block::new(&model, l)).collect();
+        // The paired kernels serve block formats only; f32/f16 layer weights
+        // have no paired path (they used to panic in `gemv_prepared` on the
+        // first two-token prompt), so those models step one token at a time.
+        let pairable = blocks.iter().all(|b| {
+            [&b.q, &b.k, &b.v, &b.o, &b.gate, &b.up, &b.down]
+                .iter()
+                .all(|n| !matches!(model.tensor(n).w, Weight::F32(_) | Weight::F16(_)))
+        });
+        let output_norm = model.tensor("output_norm.weight").row_f32(0);
         Runner {
+            blocks,
+            output_norm,
             model,
             plan,
             n_ctx,
             pos: 0,
             kv_iquf: model_quant,
-            pair_prefill: std::env::var_os("LLZ_NO_PAIR").is_none(),
+            pair_prefill: pairable && std::env::var_os("LLZ_NO_PAIR").is_none(),
+            lookup: pairable && std::env::var_os("LLZ_NO_LOOKUP").is_none(),
             kv_k: if model_quant { Vec::new() } else { vec![vec![0.0; kv_len]; n_layer] },
             kv_v: if model_quant { Vec::new() } else { vec![vec![0.0; kv_len]; n_layer] },
             kvq_k: if model_quant { vec![KvIquf::new(n_ctx, kv_stride, keep_k); n_layer] } else { Vec::new() },
@@ -858,7 +943,11 @@ impl Runner {
     /// differs is how the rows are distributed over the pool. Attention stays
     /// per-token (token B sees token A's K/V, written before it runs) and only the
     /// last position computes logits when asked.
-    pub fn forward_pair(&mut self, ta: u32, tb: u32, want_logits: bool) {
+    /// Two adjacent tokens through the network in one pass over the weights.
+    /// `want_logits` fills `s.logits` with the second token's logits;
+    /// `both_logits` instead fills `s.logits` with the first token's and
+    /// `s.logits_b` with the second's, which is what verifying a draft needs.
+    pub fn forward_pair(&mut self, ta: u32, tb: u32, want_logits: bool, both_logits: bool) {
         assert!(!self.kv_iquf, "paired prefill needs a dense f32 KV cache");
         let cfg = &self.model.cfg;
         let n_embd = cfg.n_embd;
@@ -902,13 +991,13 @@ impl Runner {
             // `l` is the stored block, `slot` is the application of it; a looped
             // model repeats a block while each application keeps its own KV rows.
             for (slot, &l) in cfg.plan.iter().enumerate() {
-                let p = |n: &str| format!("blk.{l}.{n}");
-                let qw = get(&p("attn_q.weight"));
-                let kw = get(&p("attn_k.weight"));
-                let vw = get(&p("attn_v.weight"));
-                let norm = get(&p("attn_norm.weight"));
-                cpu.rmsnorm(&s.x, &norm.row_f32(0), &mut s.xn, eps);
-                cpu.rmsnorm(&xb, &norm.row_f32(0), &mut xnb, eps);
+                let blk = &self.blocks[l as usize];
+                let qw = get(&blk.q);
+                let kw = get(&blk.k);
+                let vw = get(&blk.v);
+                let norm = &blk.attn_norm;
+                cpu.rmsnorm(&s.x, norm, &mut s.xn, eps);
+                cpu.rmsnorm(&xb, norm, &mut xnb, eps);
                 tick.mark(1); // attn_norm
                 cpu.quantize_act(&s.xn, &mut s.q8);
                 cpu.quantize_act(&xnb, &mut q8b);
@@ -918,15 +1007,15 @@ impl Runner {
                     cpu.gemv_multi_pair_prepared(&[qw, kw, vw], &s.q8, &q8b, &mut outs_a, &mut outs_b);
                 }
                 if cfg.qk_norm {
-                    let qn = get(&p("attn_q_norm.weight")).row_f32(0);
-                    let kn = get(&p("attn_k_norm.weight")).row_f32(0);
+                    let qn = &blk.q_norm;
+                    let kn = &blk.k_norm;
                     for h in 0..n_head {
-                        cpu.rmsnorm_inplace(&mut s.q[h * hd..(h + 1) * hd], &qn, eps);
-                        cpu.rmsnorm_inplace(&mut qb[h * hd..(h + 1) * hd], &qn, eps);
+                        cpu.rmsnorm_inplace(&mut s.q[h * hd..(h + 1) * hd], qn, eps);
+                        cpu.rmsnorm_inplace(&mut qb[h * hd..(h + 1) * hd], qn, eps);
                     }
                     for h in 0..n_kv {
-                        cpu.rmsnorm_inplace(&mut s.k[h * hd..(h + 1) * hd], &kn, eps);
-                        cpu.rmsnorm_inplace(&mut kb[h * hd..(h + 1) * hd], &kn, eps);
+                        cpu.rmsnorm_inplace(&mut s.k[h * hd..(h + 1) * hd], kn, eps);
+                        cpu.rmsnorm_inplace(&mut kb[h * hd..(h + 1) * hd], kn, eps);
                     }
                 }
                 tick.mark(2); // qkv_gemv
@@ -985,41 +1074,13 @@ impl Runner {
 
                 // Token A sees positions 0..=pos0, token B sees 0..=pos1 (which
                 // includes A's K/V, written just above).
-                for h in 0..n_head {
-                    let kvh = h * n_kv / n_head;
-                    let (start, stride, head) = Self::kv_view(kv_head_major, n_ctx_hm, kv_stride_hm, kvh, hd);
-                    cpu.attn_head(
-                        &s.q[h * hd..(h + 1) * hd],
-                        &self.kv_k[slot][start..],
-                        &self.kv_v[slot][start..],
-                        &mut s.attn[h * hd..(h + 1) * hd],
-                        &mut s.scores,
-                        pos0 + 1,
-                        stride,
-                        hd,
-                        head,
-                        scale,
-                    );
-                }
-                for h in 0..n_head {
-                    let kvh = h * n_kv / n_head;
-                    let (start, stride, head) = Self::kv_view(kv_head_major, n_ctx_hm, kv_stride_hm, kvh, hd);
-                    cpu.attn_head(
-                        &qb[h * hd..(h + 1) * hd],
-                        &self.kv_k[slot][start..],
-                        &self.kv_v[slot][start..],
-                        &mut attnb[h * hd..(h + 1) * hd],
-                        &mut s.scores,
-                        pos1 + 1,
-                        stride,
-                        hd,
-                        head,
-                        scale,
-                    );
-                }
+                let view = |kvh| Self::kv_view(kv_head_major, n_ctx_hm, kv_stride_hm, kvh, hd);
+                let (kc, vc) = (&self.kv_k[slot], &self.kv_v[slot]);
+                cpu.attn_heads(&s.q, kc, vc, &mut s.attn, &mut s.scores, n_head, n_kv, pos0 + 1, hd, scale, view);
+                cpu.attn_heads(&qb, kc, vc, &mut attnb, &mut s.scores, n_head, n_kv, pos1 + 1, hd, scale, view);
                 tick.mark(5); // attn
 
-                let ow = get(&p("attn_output.weight"));
+                let ow = get(&blk.o);
                 cpu.quantize_act(&s.attn, &mut s.q8);
                 cpu.quantize_act(&attnb, &mut q8b);
                 {
@@ -1031,11 +1092,11 @@ impl Runner {
                 cpu.add_inplace(&mut xb, &projb);
                 tick.mark(6); // attn_out
 
-                let gw = get(&p("ffn_gate.weight"));
-                let uw = get(&p("ffn_up.weight"));
-                let fnorm = get(&p("ffn_norm.weight"));
-                cpu.rmsnorm(&s.x, &fnorm.row_f32(0), &mut s.xn, eps);
-                cpu.rmsnorm(&xb, &fnorm.row_f32(0), &mut xnb, eps);
+                let gw = get(&blk.gate);
+                let uw = get(&blk.up);
+                let fnorm = &blk.ffn_norm;
+                cpu.rmsnorm(&s.x, fnorm, &mut s.xn, eps);
+                cpu.rmsnorm(&xb, fnorm, &mut xnb, eps);
                 cpu.quantize_act(&s.xn, &mut s.q8);
                 cpu.quantize_act(&xnb, &mut q8b);
                 {
@@ -1045,7 +1106,7 @@ impl Runner {
                 }
                 cpu.silu_mul(&mut s.gate, &s.up, &mut s.ff);
                 cpu.silu_mul(&mut gateb, &upb, &mut ffb);
-                let dw = get(&p("ffn_down.weight"));
+                let dw = get(&blk.down);
                 cpu.quantize_act(&s.ff, &mut s.q8);
                 cpu.quantize_act(&ffb, &mut q8b);
                 {
@@ -1057,12 +1118,31 @@ impl Runner {
                 cpu.add_inplace(&mut xb, &projb);
                 tick.mark(7); // ffn
             }
-            // Only the second token's logits are ever needed: it is the last
-            // position of the pair, and the caller asks for logits only at the
-            // end of the prompt.
-            if want_logits {
-                let norm = get("output_norm.weight");
-                cpu.rmsnorm(&xb, &norm.row_f32(0), &mut xnb, eps);
+            if both_logits {
+                // A draft is being verified: both positions need logits, and
+                // one paired pass over the (largest) output matrix serves both.
+                // Per token this is bit-identical to the single-token path.
+                cpu.rmsnorm(&s.x, &self.output_norm, &mut s.xn, eps);
+                cpu.rmsnorm(&xb, &self.output_norm, &mut xnb, eps);
+                let out = if tensors.contains_key("output.weight") {
+                    get("output.weight")
+                } else {
+                    get("token_embd.weight")
+                };
+                if matches!(out.w, Weight::F32(_) | Weight::F16(_)) {
+                    cpu.gemv(out, &s.xn, &mut s.logits, &mut s.q8);
+                    cpu.gemv(out, &xnb, &mut s.logits_b, &mut q8b);
+                } else {
+                    cpu.quantize_act(&s.xn, &mut s.q8);
+                    cpu.quantize_act(&xnb, &mut q8b);
+                    let mut oa: [&mut [f32]; 1] = [&mut s.logits];
+                    let mut ob: [&mut [f32]; 1] = [&mut s.logits_b];
+                    cpu.gemv_multi_pair_prepared(&[out], &s.q8, &q8b, &mut oa, &mut ob);
+                }
+            } else if want_logits {
+                // Prefill: only the second token's logits are needed, it being
+                // the last position of the prompt.
+                cpu.rmsnorm(&xb, &self.output_norm, &mut xnb, eps);
                 let out = if tensors.contains_key("output.weight") {
                     get("output.weight")
                 } else {
@@ -1114,11 +1194,11 @@ impl Runner {
                     .unwrap_or_else(|| panic!("model is missing tensor `{name}`"))
             };
             for (slot, &l) in cfg.plan.iter().enumerate() {
-                let p = |n: &str| format!("blk.{l}.{n}");
-                let qw = get(&p("attn_q.weight"));
-                let kw = get(&p("attn_k.weight"));
-                let vw = get(&p("attn_v.weight"));
-                cpu.rmsnorm(&s.x, &get(&p("attn_norm.weight")).row_f32(0), &mut s.xn, eps);
+                let blk = &self.blocks[l as usize];
+                let qw = get(&blk.q);
+                let kw = get(&blk.k);
+                let vw = get(&blk.v);
+                cpu.rmsnorm(&s.x, &blk.attn_norm, &mut s.xn, eps);
                 tick.mark(1); // attn_norm
                 if fused_qkv && cpu.is_quantized(qw) && cpu.is_quantized(kw) && cpu.is_quantized(vw) {
                     cpu.quantize_act(&s.xn, &mut s.q8);
@@ -1133,13 +1213,13 @@ impl Runner {
                     cpu.gemv(vw, &s.xn, &mut s.v, &mut s.q8);
                 }
                 if cfg.qk_norm {
-                    let qn = get(&p("attn_q_norm.weight")).row_f32(0);
-                    let kn = get(&p("attn_k_norm.weight")).row_f32(0);
+                    let qn = &blk.q_norm;
+                    let kn = &blk.k_norm;
                     for h in 0..n_head {
-                        cpu.rmsnorm_inplace(&mut s.q[h * hd..(h + 1) * hd], &qn, eps);
+                        cpu.rmsnorm_inplace(&mut s.q[h * hd..(h + 1) * hd], qn, eps);
                     }
                     for h in 0..n_kv {
-                        cpu.rmsnorm_inplace(&mut s.k[h * hd..(h + 1) * hd], &kn, eps);
+                        cpu.rmsnorm_inplace(&mut s.k[h * hd..(h + 1) * hd], kn, eps);
                     }
                 }
                 let half = hd / 2;
@@ -1180,9 +1260,9 @@ impl Runner {
 
                 let (kv_head_major, n_ctx_hm, kv_stride_hm) = (self.kv_head_major, self.n_ctx, self.kv_stride);
                 let n_ctx_now = pos + 1;
-                for h in 0..n_head {
-                    let kvh = h * n_kv / n_head;
-                    if self.kv_iquf {
+                if self.kv_iquf {
+                    for h in 0..n_head {
+                        let kvh = h * n_kv / n_head;
                         cpu.attn_head_iquf(
                             &s.q[h * hd..(h + 1) * hd],
                             &self.kvq_k[slot].base,
@@ -1199,30 +1279,30 @@ impl Runner {
                             kvh,
                             scale,
                         );
-                    } else {
-                        let (start, stride, head) = Self::kv_view(kv_head_major, n_ctx_hm, kv_stride_hm, kvh, hd);
-                        cpu.attn_head(
-                            &s.q[h * hd..(h + 1) * hd],
-                            &self.kv_k[slot][start..],
-                            &self.kv_v[slot][start..],
-                            &mut s.attn[h * hd..(h + 1) * hd],
-                            &mut s.scores,
-                            n_ctx_now,
-                            stride,
-                            hd,
-                            head,
-                            scale,
-                        );
                     }
+                } else {
+                    cpu.attn_heads(
+                        &s.q,
+                        &self.kv_k[slot],
+                        &self.kv_v[slot],
+                        &mut s.attn,
+                        &mut s.scores,
+                        n_head,
+                        n_kv,
+                        n_ctx_now,
+                        hd,
+                        scale,
+                        |kvh| Self::kv_view(kv_head_major, n_ctx_hm, kv_stride_hm, kvh, hd),
+                    );
                 }
                 tick.mark(5); // attn
-                cpu.gemv(get(&p("attn_output.weight")), &s.attn, &mut s.proj, &mut s.q8);
+                cpu.gemv(get(&blk.o), &s.attn, &mut s.proj, &mut s.q8);
                 cpu.add_inplace(&mut s.x, &s.proj);
                 tick.mark(6); // attn_out
 
-                let gw = get(&p("ffn_gate.weight"));
-                let uw = get(&p("ffn_up.weight"));
-                cpu.rmsnorm(&s.x, &get(&p("ffn_norm.weight")).row_f32(0), &mut s.xn, eps);
+                let gw = get(&blk.gate);
+                let uw = get(&blk.up);
+                cpu.rmsnorm(&s.x, &blk.ffn_norm, &mut s.xn, eps);
                 if fused_swiglu && cpu.is_quantized(gw) && cpu.is_quantized(uw) {
                     cpu.quantize_act(&s.xn, &mut s.q8);
                     let mut outs: [&mut [f32]; 2] = [&mut s.gate, &mut s.up];
@@ -1232,11 +1312,11 @@ impl Runner {
                     cpu.gemv(uw, &s.xn, &mut s.up, &mut s.q8);
                 }
                 cpu.silu_mul(&mut s.gate, &s.up, &mut s.ff);
-                cpu.gemv(get(&p("ffn_down.weight")), &s.ff, &mut s.proj, &mut s.q8);
+                cpu.gemv(get(&blk.down), &s.ff, &mut s.proj, &mut s.q8);
                 cpu.add_inplace(&mut s.x, &s.proj);
                 tick.mark(7); // ffn
             }
-            cpu.rmsnorm(&s.x, &get("output_norm.weight").row_f32(0), &mut s.xn, eps);
+            cpu.rmsnorm(&s.x, &self.output_norm, &mut s.xn, eps);
             if want_logits {
                 let out = if tensors.contains_key("output.weight") {
                     get("output.weight")
@@ -1284,7 +1364,7 @@ impl Runner {
         let mut i = 0usize;
         while pair_ok && i + 1 < prompt.len() {
             let last = i + 2 == prompt.len();
-            self.forward_pair(prompt[i], prompt[i + 1], last);
+            self.forward_pair(prompt[i], prompt[i + 1], last, false);
             i += 2;
         }
         while i < prompt.len() {
@@ -1294,25 +1374,81 @@ impl Runner {
         stats.prefill_tokens = prompt.len();
         stats.prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+        // Prompt-lookup decoding. When the last few tokens already occurred
+        // earlier in the context, the token that followed them is a cheap
+        // guess for the next one. `next` and the guess then go through the
+        // network as one pair, which reads the weights once for both (decode
+        // is bound by reading weights), and the pair's first logits decide:
+        // if sampling them yields the guess, the pair's second logits are
+        // exactly what the next single step would have produced, so two
+        // tokens cost one pass. Either way every token is sampled from the
+        // same logits, with the same `recent` and the same RNG draws, as the
+        // one-token loop: the output is identical, only faster.
         let mut out = Vec::new();
         let mut recent = prompt.to_vec();
         let start = Instant::now();
         let mut next = sampler.sample(&mut self.s.logits, &recent);
-        for step in 0..params.max_tokens {
+        let lookup = self.lookup && !self.kv_iquf;
+        // A pair step costs more than a single step (`t_pair` vs `t_single`,
+        // both measured as it runs) and yields `1 + p_accept` tokens. Draft
+        // only while that beats single steps: on a small model a pair costs
+        // relatively more, and blind drafting measured ~5% slower than none.
+        // While the gate is shut, one draft in 16 still runs so the estimate
+        // can recover when the text turns repetitive.
+        let (mut t_single, mut t_pair, mut p_accept) = (0.0f64, 0.0f64, 0.5f64);
+        let ema = |avg: f64, x: f64| if avg == 0.0 { x } else { 0.9 * avg + 0.1 * x };
+        let mut shut = 0u32;
+        loop {
             if self.model.tok.is_eog(next) {
                 break;
             }
             out.push(next);
             on_token(next);
             recent.push(next);
-            if step + 1 == params.max_tokens {
+            if out.len() == params.max_tokens || self.pos + 1 >= self.n_ctx {
                 break;
             }
-            if self.pos + 1 >= self.n_ctx {
+            let mut guess = if lookup && self.pos + 2 < self.n_ctx { draft(&recent) } else { None };
+            // Until both costs are measured: one draft to time a pair, then
+            // a single step to time that.
+            let worth = t_pair == 0.0 || (t_single > 0.0 && (1.0 + p_accept) * t_single > t_pair);
+            if guess.is_some() && !worth {
+                shut += 1;
+                if shut < 16 {
+                    guess = None;
+                } else {
+                    shut = 0;
+                }
+            }
+            let t = Instant::now();
+            let Some(d) = guess else {
+                self.forward(next, true);
+                t_single = ema(t_single, t.elapsed().as_secs_f64());
+                next = sampler.sample(&mut self.s.logits, &recent);
+                continue;
+            };
+            self.forward_pair(next, d, false, true);
+            t_pair = ema(t_pair, t.elapsed().as_secs_f64());
+            stats.drafts += 1;
+            let t1 = sampler.sample(&mut self.s.logits, &recent);
+            p_accept = ema(p_accept, if t1 == d { 1.0 } else { 0.0 });
+            if t1 != d {
+                // The guess's K/V row is simply overwritten by the next step.
+                self.pos -= 1;
+                next = t1;
+                continue;
+            }
+            stats.accepted += 1;
+            if self.model.tok.is_eog(t1) {
                 break;
             }
-            self.forward(next, true);
-            next = sampler.sample(&mut self.s.logits, &recent);
+            out.push(t1);
+            on_token(t1);
+            recent.push(t1);
+            if out.len() == params.max_tokens {
+                break;
+            }
+            next = sampler.sample(&mut self.s.logits_b, &recent);
         }
         stats.decode_tokens = out.len();
         stats.decode_ms = start.elapsed().as_secs_f64() * 1000.0;

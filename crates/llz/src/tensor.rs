@@ -1,7 +1,7 @@
 //! Weight storage. Quantized formats keep their blocks exactly as GGUF stores
 //! them so the Zig kernels can consume them in place.
 
-use crate::gguf::{DType, Gguf, TensorInfo};
+use crate::gguf::{Bytes, DType, Gguf, TensorInfo};
 
 /// The six QUF pairs. The name counts nominal weight bits: Q8+Q4 is QUF12, and
 /// the trailing `R` swaps which stage is the base.
@@ -101,11 +101,11 @@ impl Quf {
 #[derive(Clone)]
 pub enum Weight {
     F32(Vec<f32>),
-    F16(Vec<u8>),
-    Q4_0(Vec<u8>),
-    Q8_0(Vec<u8>),
-    Q2_0(Vec<u8>),
-    Q3_0(Vec<u8>),
+    F16(Bytes),
+    Q4_0(Bytes),
+    Q8_0(Bytes),
+    Q2_0(Bytes),
+    Q3_0(Bytes),
     /// A base stream plus the residual stream that refines it.
     Quf { scheme: Quf, base: Box<Weight>, res: Box<Weight> },
 }
@@ -182,11 +182,13 @@ impl Tensor {
                     .map(|b| f32::from_le_bytes(*b))
                     .collect(),
             ),
-            DType::F16 => Weight::F16(raw.to_vec()),
-            DType::Q4_0 => Weight::Q4_0(raw.to_vec()),
-            DType::Q8_0 => Weight::Q8_0(raw.to_vec()),
-            DType::Q2_0 => Weight::Q2_0(raw.to_vec()),
-            DType::Q3_0 => Weight::Q3_0(raw.to_vec()),
+            // Block formats are used in place, so the weight borrows the
+            // image (usually a file mapping) instead of copying it.
+            DType::F16 => Weight::F16(g.tensor_data(info)),
+            DType::Q4_0 => Weight::Q4_0(g.tensor_data(info)),
+            DType::Q8_0 => Weight::Q8_0(g.tensor_data(info)),
+            DType::Q2_0 => Weight::Q2_0(g.tensor_data(info)),
+            DType::Q3_0 => Weight::Q3_0(g.tensor_data(info)),
             _ => unreachable!(),
         };
         Ok(Tensor { name: info.name.clone(), rows, cols, w })

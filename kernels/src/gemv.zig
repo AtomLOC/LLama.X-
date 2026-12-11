@@ -9,6 +9,18 @@ const quant = @import("quant.zig");
 const builtin = @import("builtin");
 const have_avx2 = std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
 
+/// Software prefetch distance, in rows. Rows of one task are contiguous, so
+/// prefetching the same column `PF_ROWS` rows down reaches the next 4-row group:
+/// 2-9 KB ahead for the models here. The old distance of two blocks (68 B) sat
+/// in the line already being loaded and left each core waiting on DRAM
+/// latency; measured on a Core 7 350 (Q8_0, interleaved rounds), 4 rows took
+/// SmolLM-135M decode from 125 to 151 tok/s, Qwen3-0.6B from 39 to 49 and
+/// Qwen3-1.7B from 11 to 16, and single-thread GEMV from 17 to 24 GB/s.
+/// 8 rows and 4/8 KB fixed distances measured the same; 512 B-1 KB and
+/// 16-32 rows were slower. Prefetching past the end of a task is harmless:
+/// a prefetch never faults, and the line belongs to the next task.
+const PF_ROWS: usize = 4;
+
 const L = 8; // i32/f32 accumulator lanes per Q4_0 block
 const acc_t = @Vector(L, f32);
 
@@ -122,6 +134,7 @@ inline fn q4Block(acc: acc_t, wp: [*]const u8, xp: [*]const u8, bias: f32, corr:
 pub fn gemvQ4_0(w: [*]const u8, xq: [*]const u8, y: [*]f32, n_out: usize, k: usize) void {
     const nb = k / quant.BLOCK;
     const rbytes = nb * quant.Q4_0_BYTES;
+    const pf = PF_ROWS * rbytes;
     // Wide rows (nb > 512) recompute the correction per block instead of
     // buffering it; every model in the test set stays on the buffered path.
     var bias_buf: [512]f32 = undefined;
@@ -150,12 +163,10 @@ pub fn gemvQ4_0(w: [*]const u8, xq: [*]const u8, y: [*]f32, n_out: usize, k: usi
             const xp = xq + b * quant.Q8_0_BYTES;
             const bias = if (buffered) bias_buf[b] else q4BiasOne(xp);
             const o = b * quant.Q4_0_BYTES;
-            if (b + 2 < nb) {
-                @prefetch(w0 + o + 2 * quant.Q4_0_BYTES, .{ .locality = 2 });
-                @prefetch(w1 + o + 2 * quant.Q4_0_BYTES, .{ .locality = 2 });
-                @prefetch(w2 + o + 2 * quant.Q4_0_BYTES, .{ .locality = 2 });
-                @prefetch(w3 + o + 2 * quant.Q4_0_BYTES, .{ .locality = 2 });
-            }
+            @prefetch(w0 + o + pf, .{ .locality = 2 });
+            @prefetch(w1 + o + pf, .{ .locality = 2 });
+            @prefetch(w2 + o + pf, .{ .locality = 2 });
+            @prefetch(w3 + o + pf, .{ .locality = 2 });
             a0 = q4Block(a0, w0 + o, xp, bias, &c0);
             a1 = q4Block(a1, w1 + o, xp, bias, &c1);
             a2 = q4Block(a2, w2 + o, xp, bias, &c2);
@@ -218,6 +229,7 @@ inline fn q8Block(acc: acc8_t, wp: [*]const u8, xp: [*]const u8) acc8_t {
 pub fn gemvQ8_0(w: [*]const u8, xq: [*]const u8, y: [*]f32, n_out: usize, k: usize) void {
     const nb = k / quant.BLOCK;
     const rbytes = nb * quant.Q8_0_BYTES;
+    const pf = PF_ROWS * rbytes;
     var row: usize = 0;
     while (row + 4 <= n_out) : (row += 4) {
         const w0 = w + row * rbytes;
@@ -232,12 +244,10 @@ pub fn gemvQ8_0(w: [*]const u8, xq: [*]const u8, y: [*]f32, n_out: usize, k: usi
         while (b < nb) : (b += 1) {
             const xp = xq + b * quant.Q8_0_BYTES;
             const o = b * quant.Q8_0_BYTES;
-            if (b + 2 < nb) {
-                @prefetch(w0 + o + 2 * quant.Q8_0_BYTES, .{ .locality = 2 });
-                @prefetch(w1 + o + 2 * quant.Q8_0_BYTES, .{ .locality = 2 });
-                @prefetch(w2 + o + 2 * quant.Q8_0_BYTES, .{ .locality = 2 });
-                @prefetch(w3 + o + 2 * quant.Q8_0_BYTES, .{ .locality = 2 });
-            }
+            @prefetch(w0 + o + pf, .{ .locality = 2 });
+            @prefetch(w1 + o + pf, .{ .locality = 2 });
+            @prefetch(w2 + o + pf, .{ .locality = 2 });
+            @prefetch(w3 + o + pf, .{ .locality = 2 });
             a0 = q8Block(a0, w0 + o, xp);
             a1 = q8Block(a1, w1 + o, xp);
             a2 = q8Block(a2, w2 + o, xp);
@@ -392,10 +402,8 @@ fn gemvLow(comptime kind: quant.Kind, w: [*]const u8, xq: [*]const u8, y: [*]f32
         var b: usize = 0;
         while (b < nb) : (b += 1) {
             const xp = xq + b * quant.Q8_0_BYTES;
-            if (b + 2 < nb) {
-                @prefetch(w0 + (b + 2) * rb, .{ .locality = 2 });
-                @prefetch(w1 + (b + 2) * rb, .{ .locality = 2 });
-            }
+            @prefetch(w0 + b * rb + PF_ROWS * rbytes, .{ .locality = 2 });
+            @prefetch(w1 + b * rb + PF_ROWS * rbytes, .{ .locality = 2 });
             a0 += blockDot(kind, w0 + b * rb, xp);
             a1 += blockDot(kind, w1 + b * rb, xp);
         }
@@ -450,12 +458,10 @@ fn gemvPair(
         var b: usize = 0;
         while (b < nb) : (b += 1) {
             const xp = xq + b * quant.Q8_0_BYTES;
-            if (b + 2 < nb) {
-                @prefetch(b0 + (b + 2) * bbytes, .{ .locality = 2 });
-                @prefetch(b1 + (b + 2) * bbytes, .{ .locality = 2 });
-                @prefetch(r0 + (b + 2) * rbytes, .{ .locality = 2 });
-                @prefetch(r1 + (b + 2) * rbytes, .{ .locality = 2 });
-            }
+            @prefetch(b0 + b * bbytes + PF_ROWS * bstride, .{ .locality = 2 });
+            @prefetch(b1 + b * bbytes + PF_ROWS * bstride, .{ .locality = 2 });
+            @prefetch(r0 + b * rbytes + PF_ROWS * rstride, .{ .locality = 2 });
+            @prefetch(r1 + b * rbytes + PF_ROWS * rstride, .{ .locality = 2 });
             a0 += blockDot(bk, b0 + b * bbytes, xp) + blockDot(rk, r0 + b * rbytes, xp);
             a1 += blockDot(bk, b1 + b * bbytes, xp) + blockDot(rk, r1 + b * rbytes, xp);
         }
@@ -625,12 +631,10 @@ fn gemvLowFast(comptime kind: quant.Kind, w: [*]const u8, xq: [*]const u8, y: [*
             };
             const dx = if (buffered) scales_buf[b] else f16At(xp);
             const o = b * rb;
-            if (b + 2 < nb) {
-                @prefetch(w0 + o + 2 * rb, .{ .locality = 2 });
-                @prefetch(w1 + o + 2 * rb, .{ .locality = 2 });
-                @prefetch(w2 + o + 2 * rb, .{ .locality = 2 });
-                @prefetch(w3 + o + 2 * rb, .{ .locality = 2 });
-            }
+            @prefetch(w0 + o + PF_ROWS * rbytes, .{ .locality = 2 });
+            @prefetch(w1 + o + PF_ROWS * rbytes, .{ .locality = 2 });
+            @prefetch(w2 + o + PF_ROWS * rbytes, .{ .locality = 2 });
+            @prefetch(w3 + o + PF_ROWS * rbytes, .{ .locality = 2 });
             a0 = fastBlock(a0, kind, w0 + o, xp, dx, sx, &c0);
             a1 = fastBlock(a1, kind, w1 + o, xp, dx, sx, &c1);
             a2 = fastBlock(a2, kind, w2 + o, xp, dx, sx, &c2);
@@ -717,16 +721,14 @@ fn gemvPairFast(
                 break :blk @as(f32, @floatFromInt(@reduce(.Add, xv)));
             };
             const dx = if (buffered) scales_buf[b] else f16At(xp);
-            if (b + 2 < nb) {
-                @prefetch(b0 + (b + 2) * bbytes, .{ .locality = 2 });
-                @prefetch(b1 + (b + 2) * bbytes, .{ .locality = 2 });
-                @prefetch(b2 + (b + 2) * bbytes, .{ .locality = 2 });
-                @prefetch(b3 + (b + 2) * bbytes, .{ .locality = 2 });
-                @prefetch(r0 + (b + 2) * rbytes, .{ .locality = 2 });
-                @prefetch(r1 + (b + 2) * rbytes, .{ .locality = 2 });
-                @prefetch(r2 + (b + 2) * rbytes, .{ .locality = 2 });
-                @prefetch(r3 + (b + 2) * rbytes, .{ .locality = 2 });
-            }
+            @prefetch(b0 + b * bbytes + PF_ROWS * bstride, .{ .locality = 2 });
+            @prefetch(b1 + b * bbytes + PF_ROWS * bstride, .{ .locality = 2 });
+            @prefetch(b2 + b * bbytes + PF_ROWS * bstride, .{ .locality = 2 });
+            @prefetch(b3 + b * bbytes + PF_ROWS * bstride, .{ .locality = 2 });
+            @prefetch(r0 + b * rbytes + PF_ROWS * rstride, .{ .locality = 2 });
+            @prefetch(r1 + b * rbytes + PF_ROWS * rstride, .{ .locality = 2 });
+            @prefetch(r2 + b * rbytes + PF_ROWS * rstride, .{ .locality = 2 });
+            @prefetch(r3 + b * rbytes + PF_ROWS * rstride, .{ .locality = 2 });
             ab0 = fastBlock(ab0, bk, b0 + b * bbytes, xp, dx, sx, &cb0);
             ab1 = fastBlock(ab1, bk, b1 + b * bbytes, xp, dx, sx, &cb1);
             ab2 = fastBlock(ab2, bk, b2 + b * bbytes, xp, dx, sx, &cb2);
@@ -787,6 +789,7 @@ pub fn gemvQ4_0Chunk(
 ) void {
     const nb = k / quant.BLOCK;
     const rbytes = nb * quant.Q4_0_BYTES;
+    const pf = PF_ROWS * rbytes;
     // 128 blocks = 4096 columns, which covers every model in the test set and
     // costs 512 B per activation. Kept small deliberately: a frame past one page
     // makes the compiler emit a `___chkstk_ms` stack probe that the MSVC CRT does
@@ -815,10 +818,8 @@ pub fn gemvQ4_0Chunk(
         var b: usize = 0;
         while (b < nb) : (b += 1) {
             const o = b * quant.Q4_0_BYTES;
-            if (b + 2 < nb) {
-                @prefetch(w0 + o + 2 * quant.Q4_0_BYTES, .{ .locality = 2 });
-                @prefetch(w1 + o + 2 * quant.Q4_0_BYTES, .{ .locality = 2 });
-            }
+            @prefetch(w0 + o + pf, .{ .locality = 2 });
+            @prefetch(w1 + o + pf, .{ .locality = 2 });
             inline for (0..C) |c| {
                 const xp = xs[c] + b * quant.Q8_0_BYTES;
                 const bias_c = if (buffered) bias[c][b] else q4BiasOne(xp);
@@ -894,6 +895,7 @@ pub fn gemvQ8_0Pair(
 ) void {
     const nb = k / quant.BLOCK;
     const rbytes = nb * quant.Q8_0_BYTES;
+    const pf = PF_ROWS * rbytes;
     var row: usize = 0;
     while (row + 2 <= n_out) : (row += 2) {
         const w0 = w + row * rbytes;
@@ -907,10 +909,8 @@ pub fn gemvQ8_0Pair(
             const o = b * quant.Q8_0_BYTES;
             const xp0 = xq0 + o;
             const xp1 = xq1 + o;
-            if (b + 2 < nb) {
-                @prefetch(w0 + o + 2 * quant.Q8_0_BYTES, .{ .locality = 2 });
-                @prefetch(w1 + o + 2 * quant.Q8_0_BYTES, .{ .locality = 2 });
-            }
+            @prefetch(w0 + o + pf, .{ .locality = 2 });
+            @prefetch(w1 + o + pf, .{ .locality = 2 });
             a00 = q8Block(a00, w0 + o, xp0);
             a01 = q8Block(a01, w0 + o, xp1);
             a10 = q8Block(a10, w1 + o, xp0);

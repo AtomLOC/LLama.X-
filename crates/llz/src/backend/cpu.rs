@@ -302,6 +302,19 @@ impl Task {
                 self.rows,
                 self.k,
             ),
+            // One attention head; see `Cpu::attn_heads` for the field mapping.
+            20 => ffi::llz_attn_head(
+                self.x as *const f32,
+                self.w as *const f32,
+                self.w2 as *const f32,
+                self.y as *mut f32,
+                self.x2 as *mut f32,
+                self.rows,
+                self.x3,
+                self.k,
+                self.x4,
+                f32::from_bits(self.y3 as u32),
+            ),
             _ => ffi::llz_gemv_quf(
                 self.w as *const u8,
                 self.w2 as *const u8,
@@ -316,6 +329,27 @@ impl Task {
 }
 
 const MAX_TASKS: usize = 128;
+
+/// Row range of task `i` of `chunks` over `n` rows.
+///
+/// Chunks shrink linearly toward the end (guided scheduling). The pool hands
+/// tasks out in index order, so the large chunks go while every thread is
+/// busy and a round ends on small ones: when a low-power core takes the last
+/// task, the fast cores wait for a sliver instead of a full 1/16 of the
+/// matrix. Row `i` of the output is computed the same way whichever task owns
+/// it, so the split never changes a result. Boundaries are multiples of 4, the
+/// kernels' row-group width, so no task falls back to the narrow loops.
+fn chunk_bounds(n: usize, chunks: usize, i: usize) -> (usize, usize) {
+    let edge = |j: usize| -> usize {
+        if j >= chunks {
+            return n;
+        }
+        // F(j) = 1 - (1 - j/c)^2: chunk sizes fall linearly from 2n/c to ~0.
+        let (c, j) = (chunks as u128, j as u128);
+        ((n as u128 * j * (2 * c - j) / (c * c)) as usize) & !3
+    };
+    (edge(i), edge(i + 1))
+}
 /// Tasks per thread. Fine chunks matter on a hybrid CPU: the low-power cores
 /// are several times slower than the P-cores, and with coarse chunks a single
 /// straggler decides when the whole round finishes.
@@ -547,15 +581,16 @@ impl KKind {
     }
 }
 
-/// Number of fastest physical cores, on a hybrid CPU.
+/// Core counts on a hybrid CPU: `(fast, slow)`, or `None` when every core is
+/// the same kind.
 ///
-/// `GetLogicalProcessorInformationEx` reports an efficiency class per core:
-/// lower is faster. Using every logical CPU on a part with low-power cores is
-/// slower than using the fast ones plus a little idle capacity, because a GEMV
-/// round cannot finish before its slowest participant (measured: 4 threads
-/// 207 tok/s, 6 threads 159 tok/s on a 4P+2LPE Core 7 350).
+/// `GetLogicalProcessorInformationEx` reports an efficiency class per core,
+/// and a higher class is a faster core ("a higher value indicates a core with
+/// greater performance but lower efficiency"). This used to take the lowest
+/// class as the fastest, so on a 2P+4LPE Core 7 350 it counted the four
+/// low-power cores as the fast ones.
 #[cfg(windows)]
-fn fast_core_count() -> Option<usize> {
+fn hybrid_cores() -> Option<(usize, usize)> {
     extern "system" {
         fn GetLogicalProcessorInformationEx(
             relationship: u32,
@@ -590,18 +625,18 @@ fn fast_core_count() -> Option<usize> {
         }
         off += size;
     }
-    let fastest = *classes.iter().min()?;
-    let n = classes.iter().filter(|&&c| c == fastest).count();
+    let fastest = *classes.iter().max()?;
+    let fast = classes.iter().filter(|&&c| c == fastest).count();
     // Only meaningful when the machine actually has mixed core kinds.
-    if n >= 1 && n < classes.len() {
-        Some(n)
+    if fast < classes.len() {
+        Some((fast, classes.len() - fast))
     } else {
         None
     }
 }
 
 #[cfg(not(windows))]
-fn fast_core_count() -> Option<usize> {
+fn hybrid_cores() -> Option<(usize, usize)> {
     None
 }
 
@@ -609,7 +644,12 @@ impl Cpu {
     pub fn new(threads: usize) -> Cpu {
         let detected = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4);
         let threads = if threads == 0 {
-            fast_core_count().unwrap_or(detected).min(detected)
+            // Decode is bound by memory traffic, so slow cores still add
+            // bandwidth, but a GEMV round cannot finish before its slowest
+            // participant. On a 2P+4LPE Core 7 350 (Qwen3-0.6B Q8_0,
+            // interleaved rounds) 4 threads measured at least as fast as 2, 3
+            // or 5 and ahead of 6, which is the fast cores plus half the slow.
+            hybrid_cores().map(|(fast, slow)| fast + slow / 2).unwrap_or(detected).min(detected)
         } else {
             threads.min(detected.max(1) * 2)
         };
@@ -725,8 +765,7 @@ impl Cpu {
             let chunks = share.max(1).min(w.rows).min(MAX_TASKS - count);
             let raw = w.w.raw().expect("raw blocks");
             for c in 0..chunks {
-                let row0 = w.rows * c / chunks;
-                let row1 = w.rows * (c + 1) / chunks;
+                let (row0, row1) = chunk_bounds(w.rows, chunks, c);
                 if row1 <= row0 {
                     continue;
                 }
@@ -746,6 +785,9 @@ impl Cpu {
                 count += 1;
             }
         }
+        // Largest first across all the matrices, so the round ends on small
+        // chunks (see `chunk_bounds`).
+        tasks[..count].sort_unstable_by_key(|t| std::cmp::Reverse(t.rows * t.k));
         self.dispatch_tasks(&tasks[..count]);
     }
 
@@ -810,8 +852,7 @@ impl Cpu {
             let raw = w.w.raw().expect("raw blocks");
             let pair_kind = if matches!(kind, KKind::Q4_0) { 10u8 } else { 11u8 };
             for c in 0..chunks {
-                let row0 = w.rows * c / chunks;
-                let row1 = w.rows * (c + 1) / chunks;
+                let (row0, row1) = chunk_bounds(w.rows, chunks, c);
                 if row1 <= row0 {
                     continue;
                 }
@@ -831,6 +872,9 @@ impl Cpu {
                 count += 1;
             }
         }
+        // Largest first across all the matrices, so the round ends on small
+        // chunks (see `chunk_bounds`).
+        tasks[..count].sort_unstable_by_key(|t| std::cmp::Reverse(t.rows * t.k));
         self.dispatch_tasks(&tasks[..count]);
     }
 
@@ -942,8 +986,7 @@ impl Cpu {
         let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 }; MAX_TASKS];
         let mut count = 0usize;
         for i in 0..chunks {
-            let row0 = n_out * i / chunks;
-            let row1 = n_out * (i + 1) / chunks;
+            let (row0, row1) = chunk_bounds(n_out, chunks, i);
             if row1 <= row0 {
                 continue;
             }
@@ -1048,8 +1091,7 @@ impl Cpu {
         let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 }; MAX_TASKS];
         let mut count = 0usize;
         for i in 0..chunks {
-            let row0 = n_out * i / chunks;
-            let row1 = n_out * (i + 1) / chunks;
+            let (row0, row1) = chunk_bounds(n_out, chunks, i);
             if row1 <= row0 {
                 continue;
             }
@@ -1092,8 +1134,7 @@ impl Cpu {
         let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 }; MAX_TASKS];
         let mut count = 0usize;
         for i in 0..chunks {
-            let row0 = n_out * i / chunks;
-            let row1 = n_out * (i + 1) / chunks;
+            let (row0, row1) = chunk_bounds(n_out, chunks, i);
             if row1 <= row0 {
                 continue;
             }
@@ -1172,8 +1213,7 @@ impl Cpu {
         let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 }; MAX_TASKS];
         let mut count = 0usize;
         for i in 0..chunks {
-            let row0 = n_out * i / chunks;
-            let row1 = n_out * (i + 1) / chunks;
+            let (row0, row1) = chunk_bounds(n_out, chunks, i);
             if row1 <= row0 {
                 continue;
             }
@@ -1255,33 +1295,73 @@ impl Cpu {
         unsafe { ffi::llz_add_inplace(dst.as_mut_ptr(), src.as_ptr(), dst.len()) }
     }
 
+    /// Every query head of one layer, one head per task in a single pool
+    /// round. Attention used to run head by head on the calling thread while
+    /// the pool spun, which made it the largest serial phase of a decode step
+    /// once the context grew past a few hundred tokens.
+    ///
+    /// Heads write disjoint slices of `out` and of `scores`, which must hold
+    /// `n_head * n_ctx` floats, and only read `q` and the cache, so the round
+    /// needs no other synchronisation. `view(kv_head)` returns the
+    /// `(start, row_stride, head_arg)` triple `llz_attn_head` takes. Results
+    /// are bit-identical to the old head-by-head loop: each head runs the same
+    /// kernel on the same inputs.
     #[allow(clippy::too_many_arguments)]
-    pub fn attn_head(
+    pub fn attn_heads(
         &self,
         q: &[f32],
         kc: &[f32],
         vc: &[f32],
         out: &mut [f32],
         scores: &mut [f32],
+        n_head: usize,
+        n_kv: usize,
         n_ctx: usize,
-        kv_stride: usize,
         head_dim: usize,
-        h: usize,
         scale: f32,
+        view: impl Fn(usize) -> (usize, usize, usize),
     ) {
-        unsafe {
-            ffi::llz_attn_head(
-                q.as_ptr(),
-                kc.as_ptr(),
-                vc.as_ptr(),
-                out.as_mut_ptr(),
-                scores.as_mut_ptr(),
-                n_ctx,
-                kv_stride,
-                head_dim,
-                h,
-                scale,
-            )
+        assert!(q.len() >= n_head * head_dim && out.len() >= n_head * head_dim, "attn_heads: q/out size");
+        assert!(scores.len() >= n_head * n_ctx, "attn_heads: scores needs n_head * n_ctx");
+        let mut tasks =
+            [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 };
+                MAX_TASKS];
+        let mut count = 0usize;
+        for h in 0..n_head {
+            let (start, stride, head) = view(h * n_kv / n_head);
+            // The last element the kernel reads, checked here because the
+            // task carries raw pointers.
+            let end = start + (n_ctx - 1) * stride + (head + 1) * head_dim;
+            assert!(end <= kc.len() && end <= vc.len(), "attn_heads: cache view out of range");
+            tasks[count] = Task {
+                kind: 20,
+                w: kc[start..].as_ptr() as usize,
+                w2: vc[start..].as_ptr() as usize,
+                x: q[h * head_dim..].as_ptr() as usize,
+                y: out[h * head_dim..].as_mut_ptr() as usize,
+                rows: n_ctx,
+                k: head_dim,
+                aux: 0,
+                x2: scores[h * n_ctx..].as_mut_ptr() as usize,
+                y2: 0,
+                x3: stride,
+                x4: head,
+                y3: scale.to_bits() as usize,
+                y4: 0,
+            };
+            count += 1;
+            if count == MAX_TASKS || h + 1 == n_head {
+                // A short context is a few microseconds of work, less than
+                // waking the pool costs.
+                if n_head * n_ctx * head_dim * 2 < self.par_threshold {
+                    for t in &tasks[..count] {
+                        unsafe { t.run() };
+                    }
+                } else {
+                    self.dispatch_tasks(&tasks[..count]);
+                }
+                count = 0;
+            }
         }
     }
 
