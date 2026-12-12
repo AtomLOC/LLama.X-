@@ -55,6 +55,15 @@ else
     exit 1
 fi
 
+step "float weights (a multi-token prompt, so prefill is exercised)"
+python tools/make_tiny_gguf.py "$BUILD/float.gguf" --quant f32 | sed -n '1p'
+if ! "$BUILD/llz.exe" run "$BUILD/float.gguf" -p "Once upon a time" -n 4 --temp 0 >"$BUILD/float.txt" 2>&1; then
+    cat "$BUILD/float.txt"
+    echo "FAIL: a float model must run a multi-token prompt"
+    exit 1
+fi
+echo "f32 model runs"
+
 step "goose plan compiler (JIT) and runtime"
 if [ -x "$GOOSE" ]; then
     "$GOOSE" run goose/plan.goose -- models/tiny-q4_0.gguf --out "$BUILD/plan.json"

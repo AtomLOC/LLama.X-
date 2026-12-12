@@ -15,7 +15,7 @@ pub const Q2_0_BYTES = quant.Q2_0_BYTES;
 pub const Q3_0_BYTES = quant.Q3_0_BYTES;
 
 export fn llz_kernel_version() callconv(.c) u32 {
-    return 3; // 3: llama.cpp K-quants
+    return 4; // 4: batched llz_gemm
 }
 
 export fn llz_kernel_block() callconv(.c) u32 {
@@ -67,6 +67,19 @@ export fn llz_dequantize_k(src: [*]const u8, out: [*]f32, n: usize, qtype: u32) 
 export fn llz_gemv_k(w: [*]const u8, xq8: [*]const u8, y: [*]f32, n_out: usize, k: usize, qtype: u32) callconv(.c) void {
     switch (qtype) {
         inline 10...14 => |id| kquant.gemv(@enumFromInt(id), w, xq8, y, n_out, k),
+        else => {},
+    }
+}
+
+/// `n_rhs` Q8_0 activation vectors, one after another in `xq8`, against one
+/// matrix: vector `v` writes `y[v * stride..][0..n_out]`. `qtype` is the GGUF
+/// type id of the weights (2 Q4_0, 8 Q8_0, 10..14 K-quants); any other writes
+/// nothing. Results are identical to `n_rhs` single-vector calls.
+export fn llz_gemm(w: [*]const u8, xq8: [*]const u8, y: [*]f32, n_out: usize, k: usize, n_rhs: usize, stride: usize, qtype: u32) callconv(.c) void {
+    switch (qtype) {
+        2 => gemv.gemmBlock(true, w, xq8, y, n_out, k, n_rhs, stride),
+        8 => gemv.gemmBlock(false, w, xq8, y, n_out, k, n_rhs, stride),
+        inline 10...14 => |id| kquant.gemm(@enumFromInt(id), w, xq8, y, n_out, k, n_rhs, stride),
         else => {},
     }
 }

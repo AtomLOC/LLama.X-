@@ -260,6 +260,12 @@ inline fn laneScales(comptime kind: Kind, h: *const Header, comptime c: usize) I
     return @shuffle(i16, two, undefined, mask);
 }
 
+/// Activation vectors one kernel pass serves; more are handled in groups.
+pub const RHS = quant.RHS;
+
+/// `R` rows against one activation vector: the decode path. It keeps the
+/// unpacked weights in registers, which `gemmRows` cannot when it has to reuse
+/// them.
 fn gemvRows(comptime kind: Kind, comptime R: usize, w: [*]const u8, rbytes: usize, acts: []const Act, y: [*]f32, first: bool) void {
     var acc: [R]F32V8 = @splat(@splat(0));
     var mins: [R]F32V8 = @splat(@splat(0));
@@ -294,20 +300,114 @@ fn gemvRows(comptime kind: Kind, comptime R: usize, w: [*]const u8, rbytes: usiz
     }
 }
 
+/// One super-block of up to four rows, unpacked. Off the stack for the same
+/// reason as `act_buf`.
+threadlocal var unpacked: struct {
+    q: [4][CHUNKS]U8V32,
+    s: [4][CHUNKS]I16V16,
+    acc: [RHS][4]F32V8,
+    mins: [RHS][4]F32V8,
+} = undefined;
+
+/// `R` rows against `nrhs` activation vectors. Each super-block of weights is
+/// unpacked once and reused for every vector, which is what makes a batch
+/// cheaper than the same vectors one at a time.
+noinline fn gemmRows(comptime kind: Kind, comptime R: usize, w: [*]const u8, rbytes: usize, nsb: usize, nrhs: usize, y: [*]f32, stride: usize, first: bool) void {
+    const acc = &unpacked.acc;
+    const mins = &unpacked.mins;
+    for (0..nrhs) |v| {
+        acc[v][0..R].* = @splat(@splat(0));
+        mins[v][0..R].* = @splat(@splat(0));
+    }
+    for (0..nsb) |b| {
+        var h: [R]Header = undefined;
+        const q = &unpacked.q;
+        const s = &unpacked.s;
+        inline for (0..R) |r| {
+            const p = w + r * rbytes + b * blockBytes(kind);
+            // Each row is its own memory stream; ask for the block after next.
+            const ahead = p + 2 * blockBytes(kind);
+            if (b + 2 < nsb) {
+                @prefetch(ahead, .{ .locality = 2 });
+                @prefetch(ahead + 64, .{ .locality = 2 });
+                @prefetch(ahead + 128, .{ .locality = 2 });
+            }
+            h[r] = Header.read(kind, p);
+            inline for (0..CHUNKS) |c| {
+                q[r][c] = quants(kind, p, c);
+                s[r][c] = laneScales(kind, &h[r], c);
+            }
+        }
+        for (0..nrhs) |v| {
+            const a = &act_buf[v][b];
+            inline for (0..R) |r| {
+                // Eight chunks of at most 2 * 16002 * 128 per lane: far inside i32.
+                var sum: I32V8 = @splat(0);
+                inline for (0..CHUNKS) |c| {
+                    var pairs = maddubs(q[r][c], a.x[c]);
+                    if (offset(kind) != 0) pairs -%= a.off[c];
+                    sum +%= maddwd(pairs, s[r][c]);
+                }
+                acc[v][r] = @mulAdd(F32V8, @floatFromInt(sum), @splat(h[r].d * a.d), acc[v][r]);
+                if (offset(kind) == 0) {
+                    const m: I16V16 = h[r].m;
+                    mins[v][r] = @mulAdd(F32V8, @floatFromInt(maddwd(m, a.sums)), @splat(h[r].dmin * a.d), mins[v][r]);
+                }
+            }
+        }
+    }
+    for (0..nrhs) |v| {
+        inline for (0..R) |r| {
+            const part = @reduce(.Add, acc[v][r] - mins[v][r]);
+            const out = &y[v * stride + r];
+            out.* = if (first) part else out.* + part;
+        }
+    }
+}
+
 /// Super-blocks of prepared activations held at once (16384 columns). Wider
 /// matrices are summed in several passes.
 const ACTS = 64;
 
 /// Per thread, not on the stack: a frame this size would need a `___chkstk_ms`
 /// probe, which the MSVC linker behind the Rust host does not provide.
-threadlocal var act_buf: [ACTS]Act = undefined;
+threadlocal var act_buf: [RHS][ACTS]Act = undefined;
+
+/// y[v * stride + 0..n_out] = W[n_out, k] (K-quant) * x_v, for `n_rhs`
+/// activation vectors stored one after another as Q8_0 blocks.
+/// `k` is a multiple of 256.
+pub noinline fn gemm(comptime kind: Kind, w: [*]const u8, xq: [*]const u8, y: [*]f32, n_out: usize, k: usize, n_rhs: usize, stride: usize) void {
+    const nb = k / BLOCK_K;
+    const rbytes = nb * blockBytes(kind);
+    const xbytes = k / quant.BLOCK * quant.Q8_0_BYTES;
+    var from: usize = 0;
+    while (from < n_rhs) : (from += RHS) {
+        const nrhs = @min(RHS, n_rhs - from);
+        const out = y + from * stride;
+        var done: usize = 0;
+        while (done < nb) {
+            const n = @min(ACTS, nb - done);
+            for (0..nrhs) |v| {
+                const x = xq + (from + v) * xbytes + done * CHUNKS * quant.Q8_0_BYTES;
+                for (act_buf[v][0..n], 0..) |*a, i| a.* = Act.read(kind, x + i * CHUNKS * quant.Q8_0_BYTES);
+            }
+            const part = w + done * blockBytes(kind);
+            const first = done == 0;
+            var row: usize = 0;
+            // Four rows share one pass over the activations, as in the Q4_0 kernel.
+            while (row + 4 <= n_out) : (row += 4) gemmRows(kind, 4, part + row * rbytes, rbytes, n, nrhs, out + row, stride, first);
+            while (row < n_out) : (row += 1) gemmRows(kind, 1, part + row * rbytes, rbytes, n, nrhs, out + row, stride, first);
+            done += n;
+        }
+    }
+}
 
 /// y[n_out] = W[n_out, k] (K-quant) * x (Q8_0 blocks of the activations).
 /// `k` is a multiple of 256.
 pub fn gemv(comptime kind: Kind, w: [*]const u8, xq: [*]const u8, y: [*]f32, n_out: usize, k: usize) void {
     const nb = k / BLOCK_K;
     const rbytes = nb * blockBytes(kind);
-    const acts = &act_buf;
+    const acts = &act_buf[0];
     var done: usize = 0;
     while (done < nb) {
         const n = @min(ACTS, nb - done);
@@ -402,6 +502,37 @@ test "k-quant gemv matches its dequantized reference" {
                 }
             }
             try std.testing.expect(@abs(y[r] - want) <= 1e-6 * scale);
+        }
+    }
+}
+
+test "k-quant gemm equals one gemv per vector" {
+    const rows = 6;
+    const vectors = RHS + 3;
+    const blocks = 3;
+    const k = blocks * BLOCK_K;
+    const xbytes = k / quant.BLOCK * quant.Q8_0_BYTES;
+    const gpa = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(5);
+    const x = try gpa.alloc(f32, k);
+    defer gpa.free(x);
+    const xq = try gpa.alloc(u8, vectors * xbytes);
+    defer gpa.free(xq);
+    for (0..vectors) |v| {
+        for (x) |*f| f.* = rng.random().float(f32) * 2.0 - 1.0;
+        quant.quantizeQ8_0(x.ptr, xq.ptr + v * xbytes, k);
+    }
+    inline for (.{ Kind.q2_k, Kind.q3_k, Kind.q4_k, Kind.q5_k, Kind.q6_k }) |kind| {
+        const size = comptime blockBytes(kind);
+        const two = testBlocks(kind);
+        var w: [rows * blocks * size]u8 = undefined;
+        for (0..rows * blocks) |i| @memcpy(w[i * size ..][0..size], two[((i + i / 3) % 2) * size ..][0..size]);
+        var all: [vectors * rows]f32 = undefined;
+        gemm(kind, &w, xq.ptr, &all, rows, k, vectors, rows);
+        for (0..vectors) |v| {
+            var one: [rows]f32 = undefined;
+            gemv(kind, &w, xq.ptr + v * xbytes, &one, rows, k);
+            try std.testing.expectEqualSlices(f32, &one, all[v * rows ..][0..rows]);
         }
     }
 }

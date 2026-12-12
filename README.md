@@ -63,11 +63,11 @@ K-quants, measured separately (`llz bench -n 48`, median of 7 interleaved runs,
 | DeepSeek-R1-Distill-Qwen-1.5B | Q2_K | 29.3 tok/s |
 
 The ranges are the spread across three interleaved rounds, not a best-of: on a shared
-machine the same binary moved 67% between sessions. Built beside llama.cpp and run on
-the same SmolLM-135M files, this engine reaches 232 tok/s on Q4_0 and 181 tok/s on
-Q8_0, which leaves llama.cpp 1.2-1.4x ahead. Kernels, long-context behaviour, that
-comparison and the method are in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+machine the same binary moved 67% between sessions.
+
+Against llama.cpp on the same files and threads, decode ranges from 7% ahead to 39%
+behind and prompt processing is 18-62% behind. The table, kernels, long-context
+behaviour and the method are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Models and formats
 
@@ -156,11 +156,10 @@ bindings. No C or C++ touches compute, parsing, scheduling or glue.
   follows llama.cpp's splitting for the `default`, `gpt-2`, `qwen2`,
   `deepseek-r1-qwen`, `llama3` and `smollm` pre-tokenizers; any other name falls
   back to `default`.
-- **Float weights prefill one token at a time.** The paired prefill kernels read
-  quantized activations only, so F32/F16 models skip them.
-- **Prefill runs two tokens per pass, not a batched GEMM.** It reads the weights once
-  for a pair instead of once per token (+80% at 512 prompt tokens), but a real GEMM
-  would reuse them far better — that is where llama.cpp is furthest ahead.
+- **llama.cpp is faster on most models**, above all at prompt processing; see
+  [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+- **Float weights prefill one token at a time.** The batched kernels cover
+  Q4_0, Q8_0 and the K-quants; other formats run one token per pass.
 - **No `mmap`.** A model costs its file size in RAM.
 - **The iGPU and NPU do not execute the graph.** iGPU kernels are verified kernels,
   not an offload path; the NPU is inventoried only.

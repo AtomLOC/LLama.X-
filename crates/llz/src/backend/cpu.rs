@@ -19,6 +19,17 @@ mod ffi {
         pub fn llz_dequantize_q2_0(src: *const u8, out: *mut f32, n: usize);
         pub fn llz_dequantize_q3_0(src: *const u8, out: *mut f32, n: usize);
         pub fn llz_dequantize_k(src: *const u8, out: *mut f32, n: usize, qtype: u32);
+        #[allow(clippy::too_many_arguments)]
+        pub fn llz_gemm(
+            w: *const u8,
+            xq8: *const u8,
+            y: *mut f32,
+            n_out: usize,
+            k: usize,
+            n_rhs: usize,
+            stride: usize,
+            qtype: u32,
+        );
         pub fn llz_gemv_k(w: *const u8, xq8: *const u8, y: *mut f32, n_out: usize, k: usize, qtype: u32);
         // QUF byte-size helpers exported by the Zig side; the Goose planner
         // binds these by name, so they stay declared even when unused here.
@@ -285,6 +296,17 @@ impl Task {
                 self.y as *mut f32,
                 self.rows,
                 self.k,
+                self.aux as u32,
+            ),
+            // `x2` carries the vector count and `y2` the output stride.
+            8 => ffi::llz_gemm(
+                self.w as *const u8,
+                self.x as *const u8,
+                self.y as *mut f32,
+                self.rows,
+                self.k,
+                self.x2,
+                self.y2,
                 self.aux as u32,
             ),
             10 => ffi::llz_gemv_q4_0_pair(
@@ -778,66 +800,58 @@ impl Cpu {
         self.dispatch_tasks(&tasks[..count]);
     }
 
-    /// Several matrices against **two** already-quantized activations, published
-    /// as a single pool round.
-    ///
-    /// This is the prefill shape: the same weights serve two prompt tokens, so
-    /// the weight stream is read once for both and the pool sees one barrier
-    /// instead of one per matrix per token. Bit-identical per token to two
-    /// `gemv_multi_prepared` calls: each row's dot keeps its block and lane order.
-    // The chunk-2 prefill path in `model.rs` is the intended caller; until it
-    // lands, the only users are the bit-exactness tests, which the bin target
-    // cannot see, so this would otherwise read as dead code.
-    #[allow(dead_code)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn gemv_multi_pair_prepared(
-        &self,
-        ws: &[&Tensor],
-        xa: &[u8],
-        xb: &[u8],
-        ya: &mut [&mut [f32]],
-        yb: &mut [&mut [f32]],
-    ) {
-        assert_eq!(ws.len(), ya.len(), "gemv_multi_pair_prepared: one output per matrix");
-        assert_eq!(ws.len(), yb.len(), "gemv_multi_pair_prepared: one output per matrix");
-        let kinds: Option<Vec<KKind>> = ws
+    /// Several matrices against `n` already-quantized activations, published as
+    /// a single pool round. This is the prefill shape: `xq` holds the `n`
+    /// vectors one after another, and `ys[i]` receives `n` outputs of
+    /// `ws[i].rows` each. The weights are read once per `RHS` vectors instead of
+    /// once per vector, and every output equals its `gemv_prepared` result.
+    pub fn gemm_prepared(&self, ws: &[&Tensor], xq: &[u8], n: usize, ys: &mut [&mut [f32]]) {
+        assert_eq!(ws.len(), ys.len(), "gemm_prepared: one output per matrix");
+        if n == 0 || ws.is_empty() {
+            return;
+        }
+        let k = ws[0].cols;
+        for (w, y) in ws.iter().zip(ys.iter()) {
+            assert_eq!(w.cols, k, "gemm_prepared needs a shared activation width");
+            assert!(y.len() >= w.rows * n, "gemm_prepared output rows");
+        }
+        let xbytes = xq.len() / n;
+        let kinds: Option<Vec<(u8, &[u8])>> = ws
             .iter()
-            .map(|w| match &w.w {
-                Weight::Q4_0(_) => Some(KKind::Q4_0),
-                Weight::Q8_0(_) => Some(KKind::Q8_0),
-                _ => None,
+            .map(|w| {
+                let id = match &w.w {
+                    Weight::Q4_0(_) => DType::Q4_0,
+                    Weight::Q8_0(_) => DType::Q8_0,
+                    Weight::K(d, _) => *d,
+                    _ => return None,
+                };
+                Some((id.id() as u8, w.w.raw().expect("raw blocks")))
             })
             .collect();
         let Some(kinds) = kinds else {
-            // No paired kernel for this format: two prepared passes per matrix.
-            for (w, y) in ws.iter().zip(ya.iter_mut()) {
-                self.gemv_prepared(w, xa, y);
-            }
-            for (w, y) in ws.iter().zip(yb.iter_mut()) {
-                self.gemv_prepared(w, xb, y);
+            // No batched kernel for this format: one prepared pass per vector.
+            for (w, y) in ws.iter().zip(ys.iter_mut()) {
+                for (x, out) in xq.chunks_exact(xbytes).zip(y.chunks_exact_mut(w.rows)) {
+                    self.gemv_prepared(w, x, out);
+                }
             }
             return;
         };
-        let k = ws[0].cols;
-        for ((w, ya), yb) in ws.iter().zip(ya.iter()).zip(yb.iter()) {
-            assert_eq!(w.cols, k, "gemv_multi_pair_prepared needs a shared activation width");
-            assert!(ya.len() >= w.rows && yb.len() >= w.rows, "output rows");
-        }
         let total_rows: usize = ws.iter().map(|w| w.rows).sum();
-        let work = total_rows.saturating_mul(k);
+        let work = total_rows.saturating_mul(k).saturating_mul(n);
         let want = if work < self.par_threshold { 1 } else { self.threads };
         let budget = (want * self.chunks_per_thread).clamp(1, MAX_TASKS);
         let mut tasks =
             [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 };
                 MAX_TASKS];
         let mut count = 0usize;
-        for (i, ((w, ya), yb)) in ws.iter().zip(ya.iter_mut()).zip(yb.iter_mut()).enumerate() {
-            let kind = kinds[i];
-            let rb = kind.block_bytes(k);
+        for (i, (w, y)) in ws.iter().zip(ys.iter_mut()).enumerate() {
+            let (id, raw) = kinds[i];
+            let rb = raw.len() / w.rows;
             let share = budget * w.rows / total_rows.max(1);
-            let chunks = share.max(1).min(w.rows).min(MAX_TASKS - count);
-            let raw = w.w.raw().expect("raw blocks");
-            let pair_kind = if matches!(kind, KKind::Q4_0) { 10u8 } else { 11u8 };
+            // Leave a task for every matrix still to be queued.
+            let room = MAX_TASKS - count - (ws.len() - i - 1);
+            let chunks = share.max(1).min(w.rows).min(room);
             for c in 0..chunks {
                 let row0 = w.rows * c / chunks;
                 let row1 = w.rows * (c + 1) / chunks;
@@ -845,16 +859,16 @@ impl Cpu {
                     continue;
                 }
                 tasks[count] = Task {
-                    kind: pair_kind,
+                    kind: 8,
                     w: (raw.as_ptr() as usize) + row0 * rb,
                     w2: 0,
-                    x: xa.as_ptr() as usize,
-                    y: (ya.as_mut_ptr() as usize) + row0 * 4,
+                    x: xq.as_ptr() as usize,
+                    y: (y.as_mut_ptr() as usize) + row0 * 4,
                     rows: row1 - row0,
                     k,
-                    aux: 0,
-                    x2: xb.as_ptr() as usize,
-                    y2: (yb.as_mut_ptr() as usize) + row0 * 4,
+                    aux: id,
+                    x2: n,
+                    y2: w.rows,
                     x3: 0, x4: 0, y3: 0, y4: 0,
                 };
                 count += 1;

@@ -61,18 +61,19 @@ threads):
 | decode, 512-token prompt | 107 | same, `--prompt-tokens 512` |
 | prefill, 512-token prompt | 133 | same |
 
-Prefill does not have to cost one full pass over the weights per token:
-`forward_pair` runs two adjacent positions through each matrix together. At 512
-prompt tokens, 4 threads, alternating runs against `LLZ_NO_PAIR=1` on the same
-binary:
+Prompt tokens go through each matrix in batches (`forward_batch`, up to 32 at a
+time), so the weights are read once per 16 tokens rather than once per token.
+Against the two-tokens-per-pass path it replaced, median of 5 interleaved runs,
+128-token prompt:
 
-| prefill, 512-token prompt | before | after | |
-|---|---|---|---|
-| median | 115.5 | **208.3** tok/s | +80% |
-| per round | - | 4/4 rounds faster | |
+| model | before | after |
+|---|---|---|
+| DeepSeek-R1-Distill-Qwen-1.5B Q4_K_M | 21 tok/s | 68 tok/s |
+| Qwen3-0.6B Q8_0 | 92 tok/s | 148 tok/s |
+| SmolLM-135M Q4_0 | 358 tok/s | 456 tok/s |
 
-The output is unchanged, not merely close: with pairing on and off the logits
-checksum and top-5 are identical and a greedy run produces the same text.
+The output is unchanged: each batched kernel returns exactly what its one-token
+form returns, and `LLZ_NO_BATCH=1` produces the same text.
 
 The attention fix below is the same source before and after, 5 interleaved rounds:
 
@@ -153,7 +154,28 @@ about 10% between runs.
 | DeepSeek-R1-Distill-Qwen-1.5B | Q3_K_S | 18.3 | 28.7 |
 | Qwen1.5-0.5B-Chat | Q3_K_M | 64.9 | 87.1 |
 
-llama.cpp was not re-measured in the same session, so no comparison is claimed.
+See below for llama.cpp on the same files.
+
+## llama.cpp, all local models
+
+llama.cpp build 12831, `llama-bench -p 64 -n 48 -t 4`, against `llz bench -n 48
+--prompt-tokens 64`, median of 5 alternating runs on a machine with other
+applications open. Positive means `llz` is faster.
+
+| model | prompt llz / llama.cpp | | decode llz / llama.cpp | |
+|---|---|---|---|---|
+| Qwen3-0.6B Q4_K_M | 163 / 327 | -50% | 53 / 65 | -19% |
+| DeepSeek 1.5B Q4_K_M | 58 / 124 | -53% | 23 / 29 | -20% |
+| DeepSeek 1.5B Q3_K_S | 56 / 146 | -62% | 17 / 28 | -39% |
+| DeepSeek 1.5B Q2_K | 62 / 121 | -49% | 24 / 33 | -26% |
+| Qwen1.5-0.5B Q3_K_M | 232 / 547 | -58% | 68 / 86 | -21% |
+| SmolLM-135M Q4_0 | 441 / 997 | -56% | 185 / 222 | -17% |
+| SmolLM-135M Q8_0 | 486 / 636 | -24% | 160 / 149 | +7% |
+| Qwen3-0.6B Q8_0 | 131 / 160 | -18% | 43 / 43 | 0% |
+| Qwen3-1.7B Q8_0 | 45 / 58 | -23% | 14 / 17 | -13% |
+
+llama.cpp repacks Q4 weights at load and uses AVX-VNNI on this CPU; `llz` reads
+the file's blocks as they are and builds for the AVX2 baseline.
 
 ## QUF quality
 
@@ -199,8 +221,8 @@ All read once at startup: `LLZ_PROFILE=1` prints the per-phase decode breakdown,
 `LLZ_SPIN` sets the pool's spin budget (default 100; at 20_000 an idle 6-thread pool
 burned 2.26x the CPU for the same tokens), `LLZ_CHUNKS` sets chunks per thread
 (default 4, measured best), `LLZ_PAR_THRESHOLD` sets the minimum work before a GEMV
-goes parallel, and `LLZ_NO_PAIR=1` forces the one-token-per-pass prefill path used
-to prove the paired path is bit-identical.
+goes parallel, and `LLZ_NO_BATCH=1` forces the one-token-per-pass prefill path used
+to prove the batched path gives the same output.
 
 ## Reference numerics
 
