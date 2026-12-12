@@ -5,6 +5,7 @@
 const std = @import("std");
 const quant = @import("quant.zig");
 const gemv = @import("gemv.zig");
+const kquant = @import("kquant.zig");
 const ops = @import("ops.zig");
 
 pub const BLOCK = quant.BLOCK;
@@ -14,7 +15,7 @@ pub const Q2_0_BYTES = quant.Q2_0_BYTES;
 pub const Q3_0_BYTES = quant.Q3_0_BYTES;
 
 export fn llz_kernel_version() callconv(.c) u32 {
-    return 2; // 2: q2_0/q3_0 blocks and the QUF pair surface
+    return 3; // 3: llama.cpp K-quants
 }
 
 export fn llz_kernel_block() callconv(.c) u32 {
@@ -52,6 +53,22 @@ export fn llz_dequantize_q2_0(src: [*]const u8, out: [*]f32, n: usize) callconv(
 
 export fn llz_dequantize_q3_0(src: [*]const u8, out: [*]f32, n: usize) callconv(.c) void {
     quant.dequantizeQ3_0(src, out, n);
+}
+
+/// `qtype` is the GGUF tensor type id (10..14). `n` and `k` are multiples of
+/// 256; an unknown id writes nothing.
+export fn llz_dequantize_k(src: [*]const u8, out: [*]f32, n: usize, qtype: u32) callconv(.c) void {
+    switch (qtype) {
+        inline 10...14 => |id| kquant.dequantize(@enumFromInt(id), src, out, n),
+        else => {},
+    }
+}
+
+export fn llz_gemv_k(w: [*]const u8, xq8: [*]const u8, y: [*]f32, n_out: usize, k: usize, qtype: u32) callconv(.c) void {
+    switch (qtype) {
+        inline 10...14 => |id| kquant.gemv(@enumFromInt(id), w, xq8, y, n_out, k),
+        else => {},
+    }
 }
 
 export fn llz_quf_block_bytes(scheme: u32) callconv(.c) usize {
@@ -395,4 +412,8 @@ test "softmax sums to one" {
     var s: f32 = 0.0;
     for (x) |v| s += v;
     try testing.expect(@abs(s - 1.0) < 1e-5);
+}
+
+test {
+    _ = kquant;
 }

@@ -6,7 +6,7 @@
                ┌──────────────── Rust host (crates/llz) ────────────────┐
 GGUF file ────►│ gguf.rs      container: metadata KV + tensor directory │
                │ tensor.rs    weights kept in their quantized blocks    │
-               │ tokenizer.rs BPE vocab from the GGUF                   │
+               │ tokenizer.rs SentencePiece + byte-level BPE            │
                │ model.rs     LLaMA graph, KV cache, sampler            │
                │ backend/     device discovery + kernel dispatch        │
                └───────────────┬───────────────────────┬───────────────┘
@@ -43,7 +43,7 @@ compiler shares no code with the Rust reader. It runs under the Goose JIT
 
 **C only at the seam.** `c/llz_kernels.h` is the contract the Zig exports and the
 Rust bindings both have to honour, and `c/abi_check.c` is compiled against the
-real static library to catch drift. That is 3.5% of the source, against a 12%
+real static library to catch drift. That is 3.4% of the source, against a 12%
 cap enforced by `tools/cpp_budget.py` in `build.sh`.
 
 ## The kernel ABI
@@ -67,6 +67,23 @@ pairs `(2i, 2i+1)`; the `qwen` files keep Hugging Face order and need the
 half-split `(i, i + head_dim/2)` rotation. Getting this wrong is not subtle:
 Qwen3-1.7B scores perplexity 20.62 with the half-split tables and 247.54 with
 adjacent pairs on the same 111 tokens.
+
+## K-quants
+
+`kernels/src/kquant.zig` runs llama.cpp's Q2_K to Q6_K in place. They store 256
+weights per super-block, with a small integer scale for each group of 16 or 32.
+The kernel rescales the eight Q8_0 activation blocks under a super-block to one
+common scale, so the weight scales multiply in integers and each row needs one
+float update per 256 weights. That rescaling rounds the activations a second
+time, so results differ slightly from a float evaluation of the same weights.
+
+## Tokenizer
+
+A `gpt2`-type file is split into words by the pattern its `tokenizer.ggml.pre`
+names, each word's bytes are written in the GPT-2 alphabet, and adjacent pairs
+are merged in `tokenizer.ggml.merges` rank order. The split patterns are
+hand-written matchers over the Unicode tables in `unicode.rs`, because the host
+has no regex crate. `llama`-type files use the SentencePiece path.
 
 ## Decode path per token
 

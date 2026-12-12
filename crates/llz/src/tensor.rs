@@ -106,6 +106,8 @@ pub enum Weight {
     Q8_0(Vec<u8>),
     Q2_0(Vec<u8>),
     Q3_0(Vec<u8>),
+    /// A llama.cpp K-quant (Q2_K..Q6_K); the dtype says which.
+    K(DType, Vec<u8>),
     /// A base stream plus the residual stream that refines it.
     Quf { scheme: Quf, base: Box<Weight>, res: Box<Weight> },
 }
@@ -119,6 +121,7 @@ impl Weight {
             Weight::Q8_0(_) => DType::Q8_0,
             Weight::Q2_0(_) => DType::Q2_0,
             Weight::Q3_0(_) => DType::Q3_0,
+            Weight::K(d, _) => *d,
             // A pair has no single dtype; the base stream is what a reader that
             // ignores the residual would see.
             Weight::Quf { base, .. } => base.dtype(),
@@ -138,7 +141,7 @@ impl Weight {
     pub fn bytes(&self) -> usize {
         match self {
             Weight::F32(v) => v.len() * 4,
-            Weight::F16(v) | Weight::Q4_0(v) | Weight::Q8_0(v) | Weight::Q2_0(v) | Weight::Q3_0(v) => v.len(),
+            Weight::F16(v) | Weight::Q4_0(v) | Weight::Q8_0(v) | Weight::Q2_0(v) | Weight::Q3_0(v) | Weight::K(_, v) => v.len(),
             Weight::Quf { base, res, .. } => base.bytes() + res.bytes(),
         }
     }
@@ -146,7 +149,7 @@ impl Weight {
     /// The raw quantized bytes of a single-stage format.
     pub fn raw(&self) -> Option<&[u8]> {
         match self {
-            Weight::Q4_0(v) | Weight::Q8_0(v) | Weight::Q2_0(v) | Weight::Q3_0(v) | Weight::F16(v) => Some(v),
+            Weight::Q4_0(v) | Weight::Q8_0(v) | Weight::Q2_0(v) | Weight::Q3_0(v) | Weight::F16(v) | Weight::K(_, v) => Some(v),
             _ => None,
         }
     }
@@ -164,7 +167,7 @@ impl Tensor {
         if !info.dtype.supported() {
             return Err(format!(
                 "tensor `{}` uses {} which this build does not decode yet \
-                 (supported: f32, f16, q2_0, q3_0, q4_0, q8_0, and QUF pairs)",
+                 (supported: f32, f16, q2_0, q3_0, q4_0, q8_0, q2_k..q6_k, and QUF pairs)",
                 info.name,
                 info.dtype.name()
             ));
@@ -187,6 +190,7 @@ impl Tensor {
             DType::Q8_0 => Weight::Q8_0(raw.to_vec()),
             DType::Q2_0 => Weight::Q2_0(raw.to_vec()),
             DType::Q3_0 => Weight::Q3_0(raw.to_vec()),
+            d if d.is_k() => Weight::K(d, raw.to_vec()),
             _ => unreachable!(),
         };
         Ok(Tensor { name: info.name.clone(), rows, cols, w })
@@ -237,6 +241,14 @@ impl Tensor {
                 crate::backend::cpu::dequant_q3_0(
                     &v[row * row_bytes..row * row_bytes + row_bytes],
                     &mut out[..cols],
+                );
+            }
+            Weight::K(d, v) => {
+                let row_bytes = d.row_bytes(cols);
+                crate::backend::cpu::dequant_k(
+                    &v[row * row_bytes..row * row_bytes + row_bytes],
+                    &mut out[..cols],
+                    *d,
                 );
             }
             Weight::Quf { scheme, base, res } => {

@@ -46,6 +46,10 @@ void llz_dequantize_q4_0(const uint8_t *src, float *out, size_t n);
 void llz_dequantize_q8_0(const uint8_t *src, float *out, size_t n);
 void llz_dequantize_q2_0(const uint8_t *src, float *out, size_t n);
 void llz_dequantize_q3_0(const uint8_t *src, float *out, size_t n);
+/* llama.cpp K-quants. qtype is the GGUF type id (10..14); n and k are
+ * multiples of 256. */
+void llz_dequantize_k(const uint8_t *src, float *out, size_t n, uint32_t qtype);
+void llz_gemv_k(const uint8_t *w, const uint8_t *xq8, float *y, size_t n_out, size_t k, uint32_t qtype);
 
 /* QUF: split a row into a base stream and a residual stream, and put the two
  * back together. `base` and `res` need llz_quf_block_bytes(scheme)/2... see

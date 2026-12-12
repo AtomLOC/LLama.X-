@@ -18,6 +18,8 @@ mod ffi {
         pub fn llz_dequantize_q8_0(src: *const u8, out: *mut f32, n: usize);
         pub fn llz_dequantize_q2_0(src: *const u8, out: *mut f32, n: usize);
         pub fn llz_dequantize_q3_0(src: *const u8, out: *mut f32, n: usize);
+        pub fn llz_dequantize_k(src: *const u8, out: *mut f32, n: usize, qtype: u32);
+        pub fn llz_gemv_k(w: *const u8, xq8: *const u8, y: *mut f32, n_out: usize, k: usize, qtype: u32);
         // QUF byte-size helpers exported by the Zig side; the Goose planner
         // binds these by name, so they stay declared even when unused here.
         #[allow(dead_code)]
@@ -168,6 +170,12 @@ pub fn dequant_q3_0(src: &[u8], out: &mut [f32]) {
     unsafe { ffi::llz_dequantize_q3_0(src.as_ptr(), out.as_mut_ptr(), out.len()) }
 }
 
+/// `out.len()` is a multiple of 256 and `dtype` a K-quant.
+pub fn dequant_k(src: &[u8], out: &mut [f32], dtype: DType) {
+    assert!(dtype.is_k() && out.len().is_multiple_of(256) && src.len() >= dtype.row_bytes(out.len()));
+    unsafe { ffi::llz_dequantize_k(src.as_ptr(), out.as_mut_ptr(), out.len(), dtype.id()) }
+}
+
 /// Bytes per 32-value block of a single-stage format.
 pub fn block_bytes(dtype: DType) -> usize {
     match dtype {
@@ -247,7 +255,7 @@ pub struct Task {
     pub y: usize,
     pub rows: usize,
     pub k: usize,
-    /// QUF scheme id for kind 6; unused otherwise.
+    /// QUF scheme id for kind 6, GGUF type id for kind 7; unused otherwise.
     pub aux: u8,
     /// Second activation/output pair for the paired kernels (kinds 10/11).
     /// Zero on every single-token task.
@@ -271,6 +279,14 @@ impl Task {
             3 => ffi::llz_gemv_f16(self.w as *const u8, self.x as *const f32, self.y as *mut f32, self.rows, self.k),
             4 => ffi::llz_gemv_q2_0(self.w as *const u8, self.x as *const u8, self.y as *mut f32, self.rows, self.k),
             5 => ffi::llz_gemv_q3_0(self.w as *const u8, self.x as *const u8, self.y as *mut f32, self.rows, self.k),
+            7 => ffi::llz_gemv_k(
+                self.w as *const u8,
+                self.x as *const u8,
+                self.y as *mut f32,
+                self.rows,
+                self.k,
+                self.aux as u32,
+            ),
             10 => ffi::llz_gemv_q4_0_pair(
                 self.w as *const u8,
                 self.x as *const u8,
@@ -509,6 +525,7 @@ enum KKind {
     Q3_0,
     F32,
     F16,
+    K(DType),
 }
 
 impl KKind {
@@ -520,6 +537,7 @@ impl KKind {
             KKind::F16 => 3,
             KKind::Q2_0 => 4,
             KKind::Q3_0 => 5,
+            KKind::K(_) => 7,
         }
     }
 
@@ -531,7 +549,16 @@ impl KKind {
             DType::Q3_0 => Some(KKind::Q3_0),
             DType::F32 => Some(KKind::F32),
             DType::F16 => Some(KKind::F16),
+            d if d.is_k() => Some(KKind::K(d)),
             _ => None,
+        }
+    }
+
+    /// The task field that picks a variant within one kernel id.
+    fn aux(self) -> u8 {
+        match self {
+            KKind::K(d) => d.id() as u8,
+            _ => 0,
         }
     }
 
@@ -543,6 +570,7 @@ impl KKind {
             KKind::Q3_0 => k / 32 * 14,
             KKind::F32 => k * 4,
             KKind::F16 => k * 2,
+            KKind::K(d) => d.row_bytes(k),
         }
     }
 }
@@ -646,7 +674,7 @@ impl Cpu {
         match &w.w {
             Weight::F32(v) => self.dispatch(v.as_ptr() as usize, x.as_ptr() as usize, y.as_mut_ptr() as usize, w.rows, w.cols, KKind::F32),
             Weight::F16(v) => self.dispatch(v.as_ptr() as usize, x.as_ptr() as usize, y.as_mut_ptr() as usize, w.rows, w.cols, KKind::F16),
-            Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) => {
+            Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) | Weight::K(..) => {
                 let qbytes = w.cols / 32 * 34;
                 assert!(scratch.len() >= qbytes, "q8 scratch too small");
                 unsafe { ffi::llz_quantize_q8_0(x.as_ptr(), scratch.as_mut_ptr(), w.cols) };
@@ -691,6 +719,7 @@ impl Cpu {
             .map(|w| match &w.w {
                 Weight::Q4_0(_) => Some(KKind::Q4_0),
                 Weight::Q8_0(_) => Some(KKind::Q8_0),
+                Weight::K(d, _) => Some(KKind::K(*d)),
                 // Matched on the variant, not on `dtype()`: a QUF tensor reports
                 // its *base* dtype, so a dtype check sent QUF rows down this path
                 // and then `raw()` returned None - a panic on every `.quf` model.
@@ -738,7 +767,7 @@ impl Cpu {
                     y: (y.as_mut_ptr() as usize) + row0 * 4,
                     rows: row1 - row0,
                     k,
-                    aux: 0,
+                    aux: kind.aux(),
                     x2: 0,
                     y2: 0,
                     x3: 0, x4: 0, y3: 0, y4: 0,
@@ -837,7 +866,7 @@ impl Cpu {
     /// GEMV against activations already quantized by `quantize_act`.
     pub fn gemv_prepared(&self, w: &Tensor, xq: &[u8], y: &mut [f32]) {
         match &w.w {
-            Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) => {
+            Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) | Weight::K(..) => {
                 let kind = KKind::from_dtype(w.w.dtype()).expect("block dtype");
                 let raw = w.w.raw().expect("raw blocks");
                 self.dispatch(raw.as_ptr() as usize, xq.as_ptr() as usize, y.as_mut_ptr() as usize, w.rows, w.cols, kind);
@@ -1076,7 +1105,7 @@ impl Cpu {
     pub fn is_quantized(&self, w: &Tensor) -> bool {
         matches!(
             w.w,
-            Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) | Weight::Quf { .. }
+            Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) | Weight::K(..) | Weight::Quf { .. }
         )
     }
 
@@ -1085,7 +1114,7 @@ impl Cpu {
         let want = if work < self.par_threshold { 1 } else { self.threads };
         let chunks = (want * self.chunks_per_thread).min(n_out).clamp(1, MAX_TASKS);
         if chunks == 1 {
-            let t = Task { kind: kind.id(), w, w2: 0, x, y, rows: n_out, k, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 };
+            let t = Task { kind: kind.id(), w, w2: 0, x, y, rows: n_out, k, aux: kind.aux(), x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 };
             unsafe { t.run() };
             return;
         }
@@ -1105,6 +1134,7 @@ impl Cpu {
                 KKind::Q3_0 => (w as *const u8).wrapping_add(row0 * kind.block_bytes(k)) as usize,
                 KKind::F32 => (w as *const f32).wrapping_add(row0 * k) as usize,
                 KKind::F16 => (w as *const u8).wrapping_add(row0 * k * 2) as usize,
+                KKind::K(_) => (w as *const u8).wrapping_add(row0 * kind.block_bytes(k)) as usize,
             };
             tasks[count] = Task {
                 kind: kind.id(),
@@ -1114,7 +1144,7 @@ impl Cpu {
                 y: (y as *mut f32).wrapping_add(row0) as usize,
                 rows,
                 k,
-                aux: 0,
+                aux: kind.aux(),
                 x2: 0,
                 y2: 0,
                 x3: 0, x4: 0, y3: 0, y4: 0,

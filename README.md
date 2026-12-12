@@ -6,7 +6,7 @@
 
 A GGUF inference runtime for local CPUs: **Rust** runs the graph, **Zig** runs the
 hot loops, **Goose** compiles the execution plan, and **C** is allowed only at the ABI
-boundary — 3.48% of the source today, against a self-imposed 12% cap.
+boundary — 3.39% of the source today, against a self-imposed 12% cap.
 
 It loads real GGUF files, runs the LLaMA and Qwen3 graphs with a KV cache, and
 generates text. There are no third-party crates in the Rust host and no BLAS: the
@@ -17,14 +17,13 @@ condition-variable wake costs more than the work it schedules.
 ## Status
 
 CPU inference is complete and in use: llama-layout models (LLaMA 1/2/3, TinyLlama,
-SmolLM, stories) and Qwen3, including **looped** models whose recurrent block group is
+SmolLM, stories), Qwen2 and Qwen3, including **looped** models whose recurrent block group is
 applied repeatedly with per-loop K/V. Quantized weights run in place for F32, F16,
-Q4_0, Q8_0, the project's own Q2_0/Q3_0, and `.quf` base+residual pairs.
+Q4_0, Q8_0, llama.cpp's K-quants (Q2_K to Q6_K), the project's own Q2_0/Q3_0, and
+`.quf` base+residual pairs.
 
 The iGPU kernels are written and numerically verified against the CPU, but layers
-still execute on the CPU; the NPU is enumerated and classified, not driven. K-quant
-files are parsed and then refused with a clear error, which is the single biggest
-reason a community model will fail to load here.
+still execute on the CPU; the NPU is enumerated and classified, not driven.
 
 ## Quick start
 
@@ -54,6 +53,15 @@ interleaved in a single session so the rows are comparable with each other:
 | Qwen3-1.7B (1.72B) | Q8_0 | 1749 MiB | 9.7-16.2 tok/s |
 | Qwen3-1.7B (1.72B) | quf12 | 2672 MiB | 5.4-9.7 tok/s |
 
+K-quants, measured separately (`llz bench -n 48`, median of 7 interleaved runs,
+4 threads):
+
+| model | quant | decode |
+|---|---|---|
+| Qwen3-0.6B | Q4_K_M | 64.8 tok/s |
+| DeepSeek-R1-Distill-Qwen-1.5B | Q4_K_M | 27.7 tok/s |
+| DeepSeek-R1-Distill-Qwen-1.5B | Q2_K | 29.3 tok/s |
+
 The ranges are the spread across three interleaved rounds, not a best-of: on a shared
 machine the same binary moved 67% between sessions. Built beside llama.cpp and run on
 the same SmolLM-135M files, this engine reaches 232 tok/s on Q4_0 and 181 tok/s on
@@ -69,14 +77,16 @@ comparison and the method are in
 | Q8_0, Q4_0 | runs, quantized in place |
 | Q2_0, Q3_0 | runs (project-specific blocks, same 32-value grid as Q4_0) |
 | `.quf` base + residual | runs, single-pass fused GEMV |
-| Q4_K / Q5_K / Q6_K and other K-quants | parsed, then refused with a clear error |
+| Q2_K to Q6_K (the `_S`/`_M`/`_L` file types) | runs, quantized in place |
+| Q4_1, Q5_0/Q5_1, Q8_1, IQ and other types | refused with a clear error |
 
 | architecture | status |
 |---|---|
 | `llama` family (LLaMA 1/2/3, TinyLlama, SmolLM, stories) | runs, GQA, tied output |
+| `qwen2` (Qwen1.5/2, DeepSeek-R1-Distill-Qwen) | runs: biased Q/K/V projections, NeoX half-split RoPE |
 | `qwen3` | runs: per-head Q/K RMSNorm, NeoX half-split RoPE |
 | looped headers (`num_loops`, per-loop KV) | runs: the plan repeats the recurrent group |
-| `dory` and other nGPT variants | refused; needs nGPT scale vectors, gated attention and K-quants |
+| `dory` and other nGPT variants | refused; needs nGPT scale vectors and gated attention |
 | MoE, MLA, Phi/Gemma | not implemented |
 
 RoPE is the detail that decides whether a model produces text or noise: llama-family
@@ -128,12 +138,12 @@ A plain-English walk-through with no code:
 `python tools/cpp_budget.py` enforces the cap and prints where every line lives:
 
 ```
-  C/C++        411 lines    3.48%
-  Goose        318 lines    2.69%
-  Rust        8814 lines   74.68%
-  Zig         2260 lines   19.15%
-  total      11803 lines
-  C/C++ share 3.48% (limit 12%): OK
+  C/C++        415 lines    3.39%
+  Goose        318 lines    2.60%
+  Rust        9218 lines   75.36%
+  Zig         2281 lines   18.65%
+  total      12232 lines
+  C/C++ share 3.39% (limit 12%): OK
 ```
 
 The only C is `c/llz_kernels.h`, the ABI contract shared by all three languages, and
@@ -142,8 +152,12 @@ bindings. No C or C++ touches compute, parsing, scheduling or glue.
 
 ## Limitations
 
-- **K-quants are refused.** F32/F16/Q4_0/Q8_0/Q2_0/Q3_0 and `.quf` only, so a
-  `Q4_K_M` from the hub will not load. This is the biggest gap to llama.cpp.
+- **Byte-level tokenizer coverage is partial.** For `gpt2`-type vocabularies it
+  follows llama.cpp's splitting for the `default`, `gpt-2`, `qwen2`,
+  `deepseek-r1-qwen`, `llama3` and `smollm` pre-tokenizers; any other name falls
+  back to `default`.
+- **Float weights prefill one token at a time.** The paired prefill kernels read
+  quantized activations only, so F32/F16 models skip them.
 - **Prefill runs two tokens per pass, not a batched GEMM.** It reads the weights once
   for a pair instead of once per token (+80% at 512 prompt tokens), but a real GEMM
   would reuse them far better — that is where llama.cpp is furthest ahead.
@@ -171,7 +185,7 @@ bash build.sh
 ```
 
 - `zig build test` and `cargo test`: kernel unit tests and the host's parsing, sampler,
-  quantized-GEMV, loop-plan and regression tests.
+  quantized-GEMV, tokenizer, loop-plan and regression tests.
 - `build/abi_check.exe`: 26 checks across the C ABI, including both RoPE conventions.
 - A looped model is generated twice — once as a loop declaration, once with the blocks
   stored out in full — and both must print identical logits (`checksum: 0.01314997`).

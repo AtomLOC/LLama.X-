@@ -139,6 +139,22 @@ build/llz.exe bench models/smollm-135m-q4_0.gguf -n 64 --threads 4
 ../llama.cpp/build/bin/llama-bench.exe -m models/smollm-135m-q4_0.gguf -p 0 -n 64 -t 4 -r 5
 ```
 
+## K-quants
+
+Before and after summing each super-block in integers. Median decode tok/s over
+7 interleaved runs of `llz bench -n 48`, default 4 threads; this machine moves
+about 10% between runs.
+
+| model | quant | before | after |
+|---|---|---|---|
+| Qwen3-0.6B | Q4_K_M | 50.4 | 64.8 |
+| DeepSeek-R1-Distill-Qwen-1.5B | Q4_K_M | 17.0 | 27.7 |
+| DeepSeek-R1-Distill-Qwen-1.5B | Q2_K | 16.6 | 29.3 |
+| DeepSeek-R1-Distill-Qwen-1.5B | Q3_K_S | 18.3 | 28.7 |
+| Qwen1.5-0.5B-Chat | Q3_K_M | 64.9 | 87.1 |
+
+llama.cpp was not re-measured in the same session, so no comparison is claimed.
+
 ## QUF quality
 
 `llz quf eval` on stories260K, which is stored as F32, so the error is measured

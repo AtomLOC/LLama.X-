@@ -325,6 +325,47 @@ fn missing_tensors_are_named_at_load() {
 }
 
 #[test]
+fn attention_bias_of_the_wrong_length_is_rejected_at_load() {
+    use crate::tensor::{Tensor, Weight};
+    let tensor = |name: &str, rows: usize, cols: usize| {
+        let t = Tensor { name: name.into(), rows, cols, w: Weight::F32(vec![0.0; rows * cols]) };
+        (name.to_string(), t)
+    };
+    let mut tensors: std::collections::HashMap<_, _> =
+        crate::model::required_names(1).iter().map(|n| tensor(n, 4, 4)).collect();
+    tensors.extend([tensor("blk.0.attn_q.bias", 1, 4)]);
+    crate::model::require_tensors(&tensors, 1).expect("a bias as long as the projection");
+
+    tensors.extend([tensor("blk.0.attn_q.bias", 1, 3)]);
+    let err = crate::model::require_tensors(&tensors, 1).unwrap_err();
+    assert!(err.contains("`blk.0.attn_q.bias` holds 3 values"), "{err}");
+}
+
+#[test]
+fn split_patterns_cut_where_llama_cpp_does() {
+    use crate::tokenizer::Pre;
+    assert_eq!(Pre::Qwen2.split("I'M at 42, ok?\n\n  x"), ["I", "'M", " at", " ", "4", "2", ",", " ok", "?\n\n", " ", " x"]);
+    assert_eq!(Pre::Llama3.split("12345"), ["123", "45"]);
+    assert_eq!(Pre::Gpt2.split("a —b"), ["a", " —", "b"]);
+    // The fallback peels punctuation off first, so the space stays behind.
+    assert_eq!(Pre::Default.split("a —b"), ["a", " ", "—", "b"]);
+    assert_eq!(Pre::SmolLm.split("in 2024"), ["in", " ", "2", "0", "2", "4"]);
+    // A combining vowel sign is not a letter.
+    assert_eq!(Pre::Qwen2.split("कि"), ["क", "ि"]);
+}
+
+#[test]
+fn a_character_split_across_tokens_is_held_until_whole() {
+    let mut s = crate::tokenizer::Utf8Stream::default();
+    assert_eq!(s.push(b"a\xE2\x80"), "a");
+    assert_eq!(s.push(b"\x99b"), "\u{2019}b");
+    assert_eq!(s.push(b"\xFF\xC3"), "\u{FFFD}");
+    assert_eq!(s.push(b"\xA9"), "é");
+    assert_eq!(s.push(b"\xC3"), "");
+    assert_eq!(s.finish(), "\u{FFFD}");
+}
+
+#[test]
 fn quf_container_parses_and_rejects_out_of_range_streams() {
     let g = Gguf::parse(tiny_quf(18)).expect("valid quf");
     assert_eq!(g.quf, Some(0));

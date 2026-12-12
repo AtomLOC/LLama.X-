@@ -134,13 +134,23 @@ impl DType {
         matches!(
             self,
             DType::F32 | DType::F16 | DType::Q4_0 | DType::Q8_0 | DType::Q2_0 | DType::Q3_0
-        )
+        ) || self.is_k()
     }
 
-    /// 32-value block formats, which require a column count that is a multiple
-    /// of the block size.
-    pub fn is_block(&self) -> bool {
-        matches!(self, DType::Q4_0 | DType::Q8_0 | DType::Q2_0 | DType::Q3_0)
+    /// llama.cpp's 256-value super-block formats. Q8_K is left out: it is the
+    /// reference's scratch type for activations, not a stored weight format.
+    pub fn is_k(&self) -> bool {
+        matches!(self, DType::Q2K | DType::Q3K | DType::Q4K | DType::Q5K | DType::Q6K)
+    }
+
+    /// Values per block for the block formats, which require a column count
+    /// that is a multiple of it. 1 for the dense types.
+    pub fn block_values(&self) -> usize {
+        match self {
+            DType::Q4_0 | DType::Q8_0 | DType::Q2_0 | DType::Q3_0 => 32,
+            _ if self.is_k() => 256,
+            _ => 1,
+        }
     }
 
     /// The value stored in a GGUF tensor-info record.
@@ -644,9 +654,10 @@ impl Gguf {
                 // loader rejects the tensor itself with a clearer message.
                 continue;
             }
-            if t.dtype.is_block() && !cols.is_multiple_of(32) {
+            let block = t.dtype.block_values() as u128;
+            if !cols.is_multiple_of(block) {
                 return Err(format!(
-                    "tensor `{}` has {cols} columns, which {} cannot address (needs a multiple of 32)",
+                    "tensor `{}` has {cols} columns, which {} cannot address (needs a multiple of {block})",
                     t.name,
                     t.dtype.name()
                 ));

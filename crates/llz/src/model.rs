@@ -225,6 +225,22 @@ pub(crate) fn require_tensors(
             return Err(format!("model is missing tensor `{name}`"));
         }
     }
+    // Attention biases are optional (qwen2 has them on q/k/v). The add that
+    // applies one trusts its length, so it is checked here against the
+    // projection it belongs to.
+    for l in 0..n_layer {
+        for m in ["attn_q", "attn_k", "attn_v"] {
+            let name = format!("blk.{l}.{m}.bias");
+            let Some(bias) = tensors.get(&name) else { continue };
+            let rows = tensors[&format!("blk.{l}.{m}.weight")].rows;
+            if (bias.rows, bias.cols) != (1, rows) {
+                return Err(format!(
+                    "`{name}` holds {} values but its projection has {rows} rows",
+                    bias.rows * bias.cols
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -233,7 +249,7 @@ impl Model {
         let g = Gguf::open(path).map_err(|e| format!("{path}: {e}"))?;
         let cfg = Config::from_gguf(&g)?;
         let llama_family = cfg.arch.starts_with("llama");
-        if !llama_family && cfg.arch != "qwen3" {
+        if !llama_family && cfg.arch != "qwen2" && cfg.arch != "qwen3" {
             let loops = if cfg.plan.len() > cfg.n_layer {
                 format!(
                     "; its loop plan ({} applications over {} stored blocks) is parsed, but the rest                      of the graph it runs is not implemented",
@@ -244,7 +260,7 @@ impl Model {
                 String::new()
             };
             return Err(format!(
-                "architecture `{}` is not implemented yet (this build runs llama-family and qwen3 GGUF){}",
+                "architecture `{}` is not implemented yet (this build runs llama-family, qwen2 and qwen3 GGUF){}",
                 cfg.arch, loops
             ));
         }
@@ -917,6 +933,17 @@ impl Runner {
                     let mut outs_b: [&mut [f32]; 3] = [&mut qb, &mut kb, &mut vb];
                     cpu.gemv_multi_pair_prepared(&[qw, kw, vw], &s.q8, &q8b, &mut outs_a, &mut outs_b);
                 }
+                for (name, a, b) in [
+                    ("attn_q.bias", &mut s.q, &mut qb),
+                    ("attn_k.bias", &mut s.k, &mut kb),
+                    ("attn_v.bias", &mut s.v, &mut vb),
+                ] {
+                    if let Some(bias) = tensors.get(&p(name)) {
+                        let bias = bias.row_f32(0);
+                        cpu.add_inplace(&mut a[..bias.len()], &bias);
+                        cpu.add_inplace(&mut b[..bias.len()], &bias);
+                    }
+                }
                 if cfg.qk_norm {
                     let qn = get(&p("attn_q_norm.weight")).row_f32(0);
                     let kn = get(&p("attn_k_norm.weight")).row_f32(0);
@@ -1132,6 +1159,12 @@ impl Runner {
                     cpu.gemv(kw, &s.xn, &mut s.k, &mut s.q8);
                     cpu.gemv(vw, &s.xn, &mut s.v, &mut s.q8);
                 }
+                for (name, out) in [("attn_q.bias", &mut s.q), ("attn_k.bias", &mut s.k), ("attn_v.bias", &mut s.v)] {
+                    if let Some(b) = tensors.get(&p(name)) {
+                        let b = b.row_f32(0);
+                        cpu.add_inplace(&mut out[..b.len()], &b);
+                    }
+                }
                 if cfg.qk_norm {
                     let qn = get(&p("attn_q_norm.weight")).row_f32(0);
                     let kn = get(&p("attn_k_norm.weight")).row_f32(0);
@@ -1280,7 +1313,12 @@ impl Runner {
         // is where a prompt actually costs its time (every token used to re-read
         // the whole model). Bit-identical output, and it falls back to
         // single-token steps for the odd tail or a packed KV cache.
-        let pair_ok = self.pair_prefill && !self.kv_iquf && self.pos + 1 < self.n_ctx;
+        // The paired kernels read quantized activations only, so f32/f16
+        // projection weights take the single-token path.
+        let quantized = self.model.tensors.iter().all(|(name, t)| {
+            !name.starts_with("blk.") || !name.ends_with(".weight") || name.contains("norm") || self.model.cpu.is_quantized(t)
+        });
+        let pair_ok = self.pair_prefill && quantized && !self.kv_iquf && self.pos + 1 < self.n_ctx;
         let mut i = 0usize;
         while pair_ok && i + 1 < prompt.len() {
             let last = i + 2 == prompt.len();
