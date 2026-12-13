@@ -367,16 +367,13 @@ pub struct DecompileReport {
     pub dtype: DecompileDtype,
 }
 
-/// Decompile a QUF or quantized GGUF container into a plain GGUF.
-///
-/// QUF containers are merged (base + residual) and then written as `dtype`.
-/// Plain GGUF tensors are dequantized to `dtype`. Metadata is preserved
-/// except for `llz.quf.scheme`.
-pub fn decompile(src_path: &str, out_path: &str, dtype: DecompileDtype) -> Result<DecompileReport, String> {
-    let g = Gguf::open(src_path).map_err(|e| format!("{src_path}: {e}"))?;
-    let out_dt = dtype.dtype();
+/// One tensor ready to write: name, stored dtype, ggml dims, encoded bytes.
+pub type OutTensor = (String, DType, Vec<u64>, Vec<u8>);
 
-    let mut out_tensors: Vec<(String, DType, Vec<u64>, Vec<u8>)> = Vec::new();
+/// Every tensor of `g`, encoded as `out_dt`. QUF base+residual pairs are merged
+/// into one tensor; a plain GGUF tensor already stored as `out_dt` is copied.
+pub fn gather_tensors(g: &Gguf, out_dt: DType) -> Result<Vec<OutTensor>, String> {
+    let mut out_tensors: Vec<OutTensor> = Vec::new();
 
     if g.quf.is_some() {
         use std::collections::BTreeMap;
@@ -437,6 +434,18 @@ pub fn decompile(src_path: &str, out_path: &str, dtype: DecompileDtype) -> Resul
             out_tensors.push((info.name.clone(), out_dt, info.dims.clone(), data));
         }
     }
+
+    Ok(out_tensors)
+}
+
+/// Decompile a QUF or quantized GGUF container into a plain GGUF.
+///
+/// QUF containers are merged (base + residual) and then written as `dtype`.
+/// Plain GGUF tensors are dequantized to `dtype`. Metadata is preserved
+/// except for `llz.quf.scheme`.
+pub fn decompile(src_path: &str, out_path: &str, dtype: DecompileDtype) -> Result<DecompileReport, String> {
+    let g = Gguf::open(src_path).map_err(|e| format!("{src_path}: {e}"))?;
+    let out_tensors = gather_tensors(&g, dtype.dtype())?;
 
     let kv: Vec<(String, Value)> = g
         .kv
