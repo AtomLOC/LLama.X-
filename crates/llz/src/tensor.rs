@@ -106,7 +106,8 @@ pub enum Weight {
     Q8_0(Vec<u8>),
     Q2_0(Vec<u8>),
     Q3_0(Vec<u8>),
-    /// A llama.cpp K-quant (Q2_K..Q6_K); the dtype says which.
+    /// A K-quant or IQ block format (`dtype` says which). Q2_K..Q6_K run in the Zig
+    /// kernels; the IQ quants and Q8_K are decoded and multiplied in Rust.
     K(DType, Vec<u8>),
     /// A base stream plus the residual stream that refines it.
     Quf { scheme: Quf, base: Box<Weight>, res: Box<Weight> },
@@ -167,7 +168,7 @@ impl Tensor {
         if !info.dtype.supported() {
             return Err(format!(
                 "tensor `{}` uses {} which this build does not decode yet \
-                 (supported: f32, f16, q2_0, q3_0, q4_0, q8_0, q2_k..q6_k, and QUF pairs)",
+                 (supported: f32, f16, q2_0, q3_0, q4_0, q8_0, q2_k..q8_k, iq1_s..iq4_xs, and QUF pairs)",
                 info.name,
                 info.dtype.name()
             ));
@@ -190,7 +191,7 @@ impl Tensor {
             DType::Q8_0 => Weight::Q8_0(raw.to_vec()),
             DType::Q2_0 => Weight::Q2_0(raw.to_vec()),
             DType::Q3_0 => Weight::Q3_0(raw.to_vec()),
-            d if d.is_k() => Weight::K(d, raw.to_vec()),
+            d if d.is_k() || d.decoded_in_rust() => Weight::K(d, raw.to_vec()),
             _ => unreachable!(),
         };
         Ok(Tensor { name: info.name.clone(), rows, cols, w })
@@ -245,11 +246,12 @@ impl Tensor {
             }
             Weight::K(d, v) => {
                 let row_bytes = d.row_bytes(cols);
-                crate::backend::cpu::dequant_k(
-                    &v[row * row_bytes..row * row_bytes + row_bytes],
-                    &mut out[..cols],
-                    *d,
-                );
+                let raw = &v[row * row_bytes..row * row_bytes + row_bytes];
+                if d.is_k() {
+                    crate::backend::cpu::dequant_k(raw, &mut out[..cols], *d);
+                } else {
+                    crate::kquant::dequant_row(*d, raw, &mut out[..cols]);
+                }
             }
             Weight::Quf { scheme, base, res } => {
                 let (Some(b), Some(r)) = (base.raw(), res.raw()) else {
@@ -276,16 +278,11 @@ pub fn f16_to_f32(h: u16) -> f32 {
         if frac == 0 {
             sign << 31
         } else {
-            // subnormal: normalize
-            let mut e = -1i32;
-            let mut f = frac;
-            while f & 0x400 == 0 {
-                f <<= 1;
-                e -= 1;
-            }
-            let f = f & 0x3ff;
-            let e = (127 - 15 + e + 1) as u32;
-            (sign << 31) | (e << 23) | (f << 13)
+            // Subnormal: the value is frac * 2^-24, which f32 holds exactly. The old
+            // hand normalization came out one binade low, halving every subnormal
+            // f16 (tiny scales, which the IQ and K decoders read).
+            let mag = frac as f32 * (1.0 / 16_777_216.0);
+            return if sign != 0 { -mag } else { mag };
         }
     } else if exp == 0x1f {
         (sign << 31) | (0xff << 23) | (frac << 13)

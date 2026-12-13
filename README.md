@@ -19,8 +19,8 @@ condition-variable wake costs more than the work it schedules.
 CPU inference is complete and in use: llama-layout models (LLaMA 1/2/3, TinyLlama,
 SmolLM, stories), Qwen2 and Qwen3, including **looped** models whose recurrent block group is
 applied repeatedly with per-loop K/V. Quantized weights run in place for F32, F16,
-Q4_0, Q8_0, llama.cpp's K-quants (Q2_K to Q6_K), the project's own Q2_0/Q3_0, and
-`.quf` base+residual pairs.
+Q4_0, Q8_0, llama.cpp's K-quants (Q2_K to Q8_K), the IQ quants (IQ1_S to IQ4_XS), the
+project's own Q2_0/Q3_0, and `.quf` base+residual pairs.
 
 The iGPU kernels are written and numerically verified against the CPU, but layers
 still execute on the CPU; the NPU is enumerated and classified, not driven.
@@ -77,8 +77,9 @@ behaviour and the method are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 | Q8_0, Q4_0 | runs, quantized in place |
 | Q2_0, Q3_0 | runs (project-specific blocks, same 32-value grid as Q4_0) |
 | `.quf` base + residual | runs, single-pass fused GEMV |
-| Q2_K to Q6_K (the `_S`/`_M`/`_L` file types) | runs, quantized in place |
-| Q4_1, Q5_0/Q5_1, Q8_1, IQ and other types | refused with a clear error |
+| Q2_K to Q6_K (the `_S`/`_M`/`_L` file types) | runs, quantized in place (Zig) |
+| Q8_K, IQ1_S to IQ4_XS | runs, decoded in Rust, not SIMD-tuned yet |
+| Q4_1, Q5_0/Q5_1, Q8_1, TQ*, MXFP4 and other types | refused with a clear error |
 
 | architecture | status |
 |---|---|
@@ -176,6 +177,9 @@ bindings. No C or C++ touches compute, parsing, scheduling or glue.
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - **Float weights prefill one token at a time.** The batched kernels cover
   Q4_0, Q8_0 and the K-quants; other formats run one token per pass.
+- **IQ quants and Q8_K are not SIMD-tuned.** They decode in Rust and multiply Q8_0
+  activations, so they run slower than the Zig K-quant kernels. Their decoders match
+  llama.cpp's `ggml-quants.c` bit for bit on 15 formats; not benchmarked yet.
 - **No `mmap`.** A model costs its file size in RAM.
 - **The iGPU and NPU do not execute the graph.** iGPU kernels are verified kernels,
   not an offload path; the NPU is inventoried only.

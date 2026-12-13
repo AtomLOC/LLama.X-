@@ -64,6 +64,18 @@ if ! "$BUILD/llz.exe" run "$BUILD/float.gguf" -p "Once upon a time" -n 4 --temp 
 fi
 echo "f32 model runs"
 
+step "k-quant and iq formats load and run (every format, random blocks)"
+for t in q2_k q3_k q4_k q5_k q6_k q8_k iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq1_s iq1_m iq4_nl iq4_xs; do
+    python tools/make_tiny_gguf.py "$BUILD/kq_$t.gguf" --quant "$t" --wide >/dev/null
+    out=$("$BUILD/llz.exe" logits "$BUILD/kq_$t.gguf" --ids 5,6,7 2>/dev/null)
+    if ! echo "$out" | grep -q "^checksum: " || echo "$out" | grep -qi "nan\|inf"; then
+        echo "$out"
+        echo "FAIL: $t did not give finite logits"
+        exit 1
+    fi
+done
+echo "all 15 K and IQ formats load and give finite logits"
+
 step "goose plan compiler (JIT) and runtime"
 if [ -x "$GOOSE" ]; then
     "$GOOSE" run goose/plan.goose -- models/tiny-q4_0.gguf --out "$BUILD/plan.json"

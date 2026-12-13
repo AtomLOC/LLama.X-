@@ -3,7 +3,10 @@
 mod backend;
 mod bench;
 mod gguf;
+mod iq;
+mod iq_tables;
 mod json;
+mod kquant;
 mod model;
 mod quf;
 mod sampler;
