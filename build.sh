@@ -55,6 +55,18 @@ else
     exit 1
 fi
 
+step "speculative decoding is exact (draft + verify == plain greedy)"
+"$BUILD/llz.exe" run models/tiny-q4_0.gguf -p "the cat" -n 48 --temp 0 --no-stream 2>/dev/null > "$BUILD/spec_plain.txt"
+"$BUILD/llz.exe" run models/tiny-q4_0.gguf -p "the cat" -n 48 --temp 0 --no-stream --draft models/tiny-q4_0.gguf 2>/dev/null > "$BUILD/spec_model.txt"
+"$BUILD/llz.exe" run models/tiny-q4_0.gguf -p "the cat" -n 48 --temp 0 --no-stream --draft lookup 2>/dev/null > "$BUILD/spec_lookup.txt"
+for f in spec_model spec_lookup; do
+    if ! cmp -s "$BUILD/spec_plain.txt" "$BUILD/$f.txt"; then
+        diff "$BUILD/spec_plain.txt" "$BUILD/$f.txt" || true
+        echo "FAIL: --draft ($f) changed the output; speculation must be lossless"
+        exit 1
+    fi
+done
+echo "draft model and prompt-lookup both reproduce plain greedy: $(wc -c < "$BUILD/spec_plain.txt") bytes"
 step "float weights (a multi-token prompt, so prefill is exercised)"
 python tools/make_tiny_gguf.py "$BUILD/float.gguf" --quant f32 | sed -n '1p'
 if ! "$BUILD/llz.exe" run "$BUILD/float.gguf" -p "Once upon a time" -n 4 --temp 0 >"$BUILD/float.txt" 2>&1; then

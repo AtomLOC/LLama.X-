@@ -582,6 +582,9 @@ pub struct Runner {
     /// two are proven to produce identical logits.
     batch_prefill: bool,
     pub s: Scratch,
+    /// Logits of the *first* token of a verify pair, filled by `forward_batch_both`.
+    /// Speculative verification needs the distribution at both positions.
+    pub logits_a: Vec<f32>,
     kv_stride: usize,
     /// f32 KV caches store `[head][position][head_dim]`, so one head's whole
     /// K and V history is a contiguous stream and `attnHead` reads it with a
@@ -747,6 +750,7 @@ impl Runner {
             kvq_k: if model_quant { vec![KvIquf::new(n_ctx, kv_stride, keep_k); n_layer] } else { Vec::new() },
             kvq_v: if model_quant { vec![KvIquf::new(n_ctx, kv_stride, keep_v); n_layer] } else { Vec::new() },
             s,
+            logits_a: Vec::new(),
             kv_stride,
             kv_head_major: std::env::var("LLZ_KV_POSMAJOR").as_deref() != Ok("1"),
             rope_cos,
@@ -873,6 +877,18 @@ impl Runner {
     /// traffic changes. Callers must not use this with a packed (`kv_iquf`) KV
     /// cache or with float projection weights.
     pub fn forward_batch(&mut self, tokens: &[u32], want_logits: bool) {
+        self.forward_batch_impl(tokens, want_logits, false);
+    }
+
+    /// Like `forward_batch` over two tokens, but leaves the logits of *both*
+    /// positions behind: `logits_a` for `tokens[0]`, `s.logits` for `tokens[1]`.
+    /// Speculative verification needs both distributions in one pass.
+    pub fn forward_batch_both(&mut self, tokens: &[u32]) {
+        assert_eq!(tokens.len(), 2, "forward_batch_both takes exactly two tokens");
+        self.forward_batch_impl(tokens, true, true);
+    }
+
+    fn forward_batch_impl(&mut self, tokens: &[u32], want_logits: bool, both: bool) {
         assert!(!self.kv_iquf, "batched prefill needs a dense f32 KV cache");
         let cfg = &self.model.cfg;
         let n = tokens.len();
@@ -1050,6 +1066,13 @@ impl Runner {
                 } else {
                     get("token_embd.weight")
                 };
+                if both {
+                    // Second-to-last position: its own normed hidden state.
+                    let mut xa = vec![0.0f32; n_embd];
+                    cpu.rmsnorm(&x[(n - 2) * n_embd..(n - 1) * n_embd], &norm.row_f32(0), &mut xa, eps);
+                    self.logits_a.resize(s.logits.len(), 0.0);
+                    cpu.gemv(out, &xa, &mut self.logits_a, &mut s.q8);
+                }
                 cpu.gemv(out, &s.xn, &mut s.logits, &mut s.q8);
             }
         }
@@ -1242,6 +1265,31 @@ impl Runner {
         let _ = n_embd;
     }
 
+    /// Whether the batched kernels can be used: they take quantized activations
+    /// only, so f32/f16 projection weights take the single-token path.
+    fn batch_ok(&self) -> bool {
+        let quantized = self.model.tensors.iter().all(|(name, t)| {
+            !name.starts_with("blk.") || !name.ends_with(".weight") || name.contains("norm") || self.model.cpu.is_quantized(t)
+        });
+        self.batch_prefill && quantized && !self.kv_iquf
+    }
+
+    /// Feeds `prompt` into the KV cache, in batches where the weights allow it.
+    /// Logits are computed for the last token only when `want_logits` is set.
+    fn prefill(&mut self, prompt: &[u32], want_logits: bool) {
+        let batch_ok = self.batch_ok();
+        let mut i = 0usize;
+        while batch_ok && i + 1 < prompt.len() && self.pos + 1 < self.n_ctx {
+            let n = BATCH.min(prompt.len() - i).min(self.n_ctx - self.pos);
+            self.forward_batch(&prompt[i..i + n], want_logits && i + n == prompt.len());
+            i += n;
+        }
+        while i < prompt.len() {
+            self.forward(prompt[i], want_logits && i + 1 == prompt.len());
+            i += 1;
+        }
+    }
+
     pub fn generate(
         &mut self,
         prompt: &[u32],
@@ -1261,23 +1309,7 @@ impl Runner {
         if prompt.is_empty() {
             return (Vec::new(), stats);
         }
-        // Batched prefill: the weights are what a prompt costs, so read them
-        // once for many tokens. The batched kernels take quantized activations
-        // only, so f32/f16 projection weights take the single-token path.
-        let quantized = self.model.tensors.iter().all(|(name, t)| {
-            !name.starts_with("blk.") || !name.ends_with(".weight") || name.contains("norm") || self.model.cpu.is_quantized(t)
-        });
-        let batch_ok = self.batch_prefill && quantized && !self.kv_iquf;
-        let mut i = 0usize;
-        while batch_ok && i + 1 < prompt.len() && self.pos + 1 < self.n_ctx {
-            let n = BATCH.min(prompt.len() - i).min(self.n_ctx - self.pos);
-            self.forward_batch(&prompt[i..i + n], i + n == prompt.len());
-            i += n;
-        }
-        while i < prompt.len() {
-            self.forward(prompt[i], i + 1 == prompt.len());
-            i += 1;
-        }
+        self.prefill(prompt, true);
         stats.prefill_tokens = prompt.len();
         stats.prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -1306,10 +1338,148 @@ impl Runner {
         (out, stats)
     }
 
+    /// Greedy generation where a cheap guess is verified in one two-token pass.
+    ///
+    /// Each round a drafter proposes one token `d` after the current token `cur`:
+    /// either a small draft model (`draft = Some`) or, with `draft = None`, a
+    /// prompt-lookup guess (the token that followed the last earlier occurrence
+    /// of the current suffix). This model then runs `[cur, d]` as ONE pair pass
+    /// over its weights (`forward_batch_both`) and reads the distribution at both
+    /// positions. If its own choice after `cur` is `d`, both `d` and the token
+    /// after it come out of that single pass; if not, it keeps its own choice and
+    /// drops `d`'s K/V row. With no guess available it takes an ordinary step.
+    ///
+    /// The output is exactly what `generate` produces for the same sampler
+    /// settings at temperature 0, token for token (the batched path is bit-identical
+    /// to two single steps), so this changes speed and nothing else.
+    /// `spec` receives `(rounds, accepted)`; a round is one verify pass.
+    pub fn generate_spec(
+        &mut self,
+        mut draft: Option<&mut Runner>,
+        prompt: &[u32],
+        params: &GenParams,
+        spec: &mut (usize, usize),
+        mut on_token: impl FnMut(u32),
+    ) -> (Vec<u32>, Stats) {
+        assert!(params.temp <= 0.0, "speculative decoding is exact only for greedy sampling (--temp 0)");
+        assert!(!self.kv_iquf, "speculative decoding needs a dense f32 KV cache");
+        if let Some(d) = draft.as_deref() {
+            assert!(!d.kv_iquf, "speculative decoding needs a dense f32 KV cache");
+            assert_eq!(self.model.cfg.vocab, d.model.cfg.vocab, "draft and target must share a vocabulary");
+        }
+        let mut stats = Stats::default();
+        let mut sampler = crate::sampler::Sampler::new(
+            params.temp,
+            params.top_k,
+            params.top_p,
+            params.repeat_penalty,
+            params.seed,
+        );
+        self.reset();
+        if let Some(d) = draft.as_deref_mut() {
+            d.reset();
+        }
+        let t0 = Instant::now();
+        if prompt.is_empty() {
+            return (Vec::new(), stats);
+        }
+        self.prefill(prompt, true);
+        if let Some(d) = draft.as_deref_mut() {
+            d.prefill(prompt, false);
+        }
+        stats.prefill_tokens = prompt.len();
+        stats.prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut out: Vec<u32> = Vec::new();
+        let mut recent = prompt.to_vec();
+        let start = Instant::now();
+        let mut cur = sampler.sample(&mut self.s.logits, &recent);
+        let max = params.max_tokens;
+        let batched = self.batch_ok();
+        loop {
+            if self.model.tok.is_eog(cur) || out.len() >= max {
+                break;
+            }
+            out.push(cur);
+            on_token(cur);
+            recent.push(cur);
+            if out.len() >= max || self.pos + 2 >= self.n_ctx {
+                break;
+            }
+            let guess = match draft.as_deref_mut() {
+                Some(d) => {
+                    if d.pos + 2 >= d.n_ctx {
+                        break;
+                    }
+                    d.forward(cur, true);
+                    Some(sampler.sample(&mut d.s.logits, &recent))
+                }
+                None => prompt_lookup(&recent),
+            };
+            let Some(g) = guess else {
+                self.forward(cur, true);
+                cur = sampler.sample(&mut self.s.logits, &recent);
+                continue;
+            };
+            if batched {
+                self.forward_batch_both(&[cur, g]);
+            } else {
+                self.forward(cur, true);
+                self.logits_a.clone_from(&self.s.logits);
+                self.forward(g, true);
+            }
+            spec.0 += 1;
+            let a = sampler.sample(&mut self.logits_a, &recent);
+            if a == g {
+                if self.model.tok.is_eog(g) {
+                    break;
+                }
+                spec.1 += 1;
+                out.push(g);
+                on_token(g);
+                recent.push(g);
+                if out.len() >= max {
+                    break;
+                }
+                cur = sampler.sample(&mut self.s.logits, &recent);
+                if let Some(d) = draft.as_deref_mut() {
+                    d.forward(g, false);
+                }
+            } else {
+                // The guess was wrong: keep this model's own token and forget the
+                // K/V row the pair wrote for `g` (it is overwritten next round).
+                self.pos -= 1;
+                cur = a;
+            }
+        }
+        stats.decode_tokens = out.len();
+        stats.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+        (out, stats)
+    }
+
     /// Mean logit magnitude of the last forward pass, used by the tests.
     // Debug/diagnostic helper kept for logit sanity checks.
     #[allow(dead_code)]
     pub fn logit_checksum(&self) -> f64 {
         self.s.logits.iter().map(|v| *v as f64).sum::<f64>() / self.s.logits.len().max(1) as f64
     }
+}
+
+/// Prompt-lookup guess: the token that followed the most recent earlier
+/// occurrence of the current suffix (3 tokens, then 2). Free to compute, and
+/// right often enough on quoted, structured or repetitive text to be worth a
+/// verification pass; on novel prose it usually finds nothing and costs nothing.
+fn prompt_lookup(hist: &[u32]) -> Option<u32> {
+    for n in [3usize, 2] {
+        if hist.len() <= n {
+            continue;
+        }
+        let suffix = &hist[hist.len() - n..];
+        for start in (0..hist.len() - n).rev() {
+            if &hist[start..start + n] == suffix {
+                return Some(hist[start + n]);
+            }
+        }
+    }
+    None
 }
