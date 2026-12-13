@@ -394,7 +394,7 @@ fn quantized_gemv_matches_dequantized_reference() {
     };
     let w: Vec<f32> = (0..rows * cols).map(|_| rnd()).collect();
     let x: Vec<f32> = (0..cols).map(|_| rnd()).collect();
-    let t = Tensor { name: "t".into(), rows, cols, w: Weight::Q4_0(quantize_q4_0(&w)) };
+    let t = Tensor { name: "t".into(), rows, cols, w: Weight::Q4_0(quantize_q4_0(&w).into()) };
 
     let cpu = Cpu::new(2);
     let mut y = vec![0.0f32; rows];
@@ -463,7 +463,7 @@ fn quf_pair_refines_its_base_and_base_only_matches_it() {
         name: "q".into(),
         rows,
         cols,
-        w: Weight::Quf { scheme, base: Box::new(Weight::Q4_0(base.clone())), res: Box::new(Weight::Q8_0(res.clone())) },
+        w: Weight::Quf { scheme, base: Box::new(Weight::Q4_0(base.clone().into())), res: Box::new(Weight::Q8_0(res.clone().into())) },
     };
 
     // Pair error versus base-only error on the same weights.
@@ -507,7 +507,7 @@ fn quf_pair_refines_its_base_and_base_only_matches_it() {
     cpu_base.quf_base_only = true;
     let mut yb = vec![0.0f32; rows];
     cpu_base.gemv(&t, &x, &mut yb, &mut scratch);
-    let t4 = Tensor { name: "b".into(), rows, cols, w: Weight::Q4_0(b.clone()) };
+    let t4 = Tensor { name: "b".into(), rows, cols, w: Weight::Q4_0(b.clone().into()) };
     let mut y4 = vec![0.0f32; rows];
     cpu_base.gemv(&t4, &x, &mut y4, &mut scratch);
     for r in 0..rows {
@@ -535,7 +535,7 @@ fn fused_multi_gemv_is_bit_identical_to_separate_calls() {
     // One Q4_0, one Q8_0, one Q4_0: the fused round has to handle a mix.
     let mut mk = |r: usize, q8: bool| -> Tensor {
         let w: Vec<f32> = (0..r * cols).map(|_| next()).collect();
-        let w = if q8 { Weight::Q8_0(quantize_q8_0(&w)) } else { Weight::Q4_0(quantize_q4_0(&w)) };
+        let w = if q8 { Weight::Q8_0(quantize_q8_0(&w).into()) } else { Weight::Q4_0(quantize_q4_0(&w).into()) };
         Tensor { name: format!("t{r}"), rows: r, cols, w }
     };
     let ts = [mk(rows[0], false), mk(rows[1], true), mk(rows[2], false)];
@@ -594,8 +594,8 @@ fn quf_tensors_fall_back_instead_of_panicking() {
         cols,
         w: Weight::Quf {
             scheme: Quf::Q12R,
-            base: Box::new(Weight::Q4_0(base)),
-            res: Box::new(Weight::Q8_0(res)),
+            base: Box::new(Weight::Q4_0(base.into())),
+            res: Box::new(Weight::Q8_0(res.into())),
         },
     };
 
@@ -625,7 +625,7 @@ fn quf_tensors_fall_back_instead_of_panicking() {
     assert_eq!(one, fused, "gemv_multi_prepared must fall back for QUF");
 
     // and a plain Q4_0 tensor still takes the fused path with equal results
-    let t4 = Tensor { name: "q4".into(), rows, cols, w: Weight::Q4_0(quantize_q4_0(&w)) };
+    let t4 = Tensor { name: "q4".into(), rows, cols, w: Weight::Q4_0(quantize_q4_0(&w).into()) };
     let mut one4 = vec![0.0f32; rows];
     cpu.gemv_prepared(&t4, &xq, &mut one4);
     let mut fused4 = vec![0.0f32; rows];
@@ -703,9 +703,9 @@ fn batched_prefill_matches_one_token_at_a_time() {
         block[..4].copy_from_slice(&[0x00, 0x20, 0x00, 0x24]);
     }
     let ts = [
-        mk(7, Weight::Q4_0(quantize_q4_0(&q4))),
-        mk(3, Weight::Q8_0(quantize_q8_0(&q8))),
-        mk(5, Weight::K(DType::Q4K, k)),
+        mk(7, Weight::Q4_0(quantize_q4_0(&q4).into())),
+        mk(3, Weight::Q8_0(quantize_q8_0(&q8).into())),
+        mk(5, Weight::K(DType::Q4K, k.into())),
     ];
 
     for threads in [1usize, 4] {

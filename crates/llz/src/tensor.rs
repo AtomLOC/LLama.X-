@@ -2,6 +2,40 @@
 //! them so the Zig kernels can consume them in place.
 
 use crate::gguf::{DType, Gguf, TensorInfo};
+use std::ops::Deref;
+use std::sync::Arc;
+
+/// Read-only bytes for one tensor: a window into the model image that the
+/// tensors share, so loading does not copy every weight a second time.
+#[derive(Clone)]
+pub struct Bytes {
+    buf: Arc<Vec<u8>>,
+    start: usize,
+    len: usize,
+}
+
+impl Bytes {
+    /// A window of `len` bytes at `start`. Panics if it leaves the image, the
+    /// same as slicing the image would.
+    pub fn view(buf: &Arc<Vec<u8>>, start: usize, len: usize) -> Bytes {
+        assert!(start + len <= buf.len(), "tensor window leaves the model image");
+        Bytes { buf: Arc::clone(buf), start, len }
+    }
+}
+
+impl From<Vec<u8>> for Bytes {
+    fn from(v: Vec<u8>) -> Bytes {
+        let len = v.len();
+        Bytes { buf: Arc::new(v), start: 0, len }
+    }
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.start..self.start + self.len]
+    }
+}
 
 /// The six QUF pairs. The name counts nominal weight bits: Q8+Q4 is QUF12, and
 /// the trailing `R` swaps which stage is the base.
@@ -101,13 +135,13 @@ impl Quf {
 #[derive(Clone)]
 pub enum Weight {
     F32(Vec<f32>),
-    F16(Vec<u8>),
-    Q4_0(Vec<u8>),
-    Q8_0(Vec<u8>),
-    Q2_0(Vec<u8>),
-    Q3_0(Vec<u8>),
+    F16(Bytes),
+    Q4_0(Bytes),
+    Q8_0(Bytes),
+    Q2_0(Bytes),
+    Q3_0(Bytes),
     /// A llama.cpp K-quant (Q2_K..Q6_K); the dtype says which.
-    K(DType, Vec<u8>),
+    K(DType, Bytes),
     /// A base stream plus the residual stream that refines it.
     Quf { scheme: Quf, base: Box<Weight>, res: Box<Weight> },
 }
@@ -149,7 +183,7 @@ impl Weight {
     /// The raw quantized bytes of a single-stage format.
     pub fn raw(&self) -> Option<&[u8]> {
         match self {
-            Weight::Q4_0(v) | Weight::Q8_0(v) | Weight::Q2_0(v) | Weight::Q3_0(v) | Weight::F16(v) | Weight::K(_, v) => Some(v),
+            Weight::Q4_0(v) | Weight::Q8_0(v) | Weight::Q2_0(v) | Weight::Q3_0(v) | Weight::F16(v) | Weight::K(_, v) => Some(&v[..]),
             _ => None,
         }
     }
@@ -172,11 +206,12 @@ impl Tensor {
                 info.dtype.name()
             ));
         }
-        let raw = g.tensor_bytes(info);
+        let raw = g.tensor_view(info);
         let cols = info.cols();
         let rows = info.rows();
         let expected = info.dtype.row_bytes(cols) * rows;
         assert_eq!(raw.len(), expected, "tensor `{}` size mismatch", info.name);
+        // Quantized formats share the image; only F32 has to be converted.
         let w = match info.dtype {
             DType::F32 => Weight::F32(
                 raw.as_chunks::<4>()
@@ -185,12 +220,12 @@ impl Tensor {
                     .map(|b| f32::from_le_bytes(*b))
                     .collect(),
             ),
-            DType::F16 => Weight::F16(raw.to_vec()),
-            DType::Q4_0 => Weight::Q4_0(raw.to_vec()),
-            DType::Q8_0 => Weight::Q8_0(raw.to_vec()),
-            DType::Q2_0 => Weight::Q2_0(raw.to_vec()),
-            DType::Q3_0 => Weight::Q3_0(raw.to_vec()),
-            d if d.is_k() => Weight::K(d, raw.to_vec()),
+            DType::F16 => Weight::F16(raw),
+            DType::Q4_0 => Weight::Q4_0(raw),
+            DType::Q8_0 => Weight::Q8_0(raw),
+            DType::Q2_0 => Weight::Q2_0(raw),
+            DType::Q3_0 => Weight::Q3_0(raw),
+            d if d.is_k() => Weight::K(d, raw),
             _ => unreachable!(),
         };
         Ok(Tensor { name: info.name.clone(), rows, cols, w })
