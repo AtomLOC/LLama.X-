@@ -95,6 +95,22 @@ HF-order files rotate the half split `(i, i + head_dim/2)`. Both are implemented
 chosen by architecture, because applying the wrong one to Qwen3-1.7B scores 247.5
 perplexity instead of 20.6.
 
+## Unpacking a model
+
+`llz unpack` writes every tensor to its own file, plus a `manifest.json` with each
+tensor's name, source type, dims and numpy shape:
+
+```bash
+build/llz.exe unpack models/smollm-135m-q8_0.gguf -o out/smollm            # f16 (default)
+build/llz.exe unpack models/smollm-135m-q8_0.gguf -o out/smollm --dtype f32
+build/llz.exe unpack models/smollm-135m-q8_0.gguf -o out/smollm --dtype native
+```
+
+`native` copies the packed bytes unchanged, so it also works on files this runtime
+cannot run yet (K-quants). Decoded output is row-major little endian: load a file with
+`np.fromfile(p, "<f4").reshape(shape)`. A `.quf` file has no native form, so it needs
+`--dtype f16` or `f32`.
+
 ## The `.quf` container
 
 `.quf` is this project's own format. Every weight is stored twice — a **base** stream

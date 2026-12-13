@@ -10,6 +10,7 @@ mod sampler;
 mod tensor;
 mod tokenizer;
 mod unicode;
+mod unpack;
 
 #[cfg(test)]
 mod tests;
@@ -33,6 +34,8 @@ USAGE:
   llz bench <model.gguf> [options]          end-to-end tokens/s
   llz bench-kernels [options]               kernel microbenchmarks
   llz decompile <model> -o <out.gguf>       dequantize QUF/GGUF to plain GGUF
+  llz unpack <model> -o <dir>               one raw file per tensor + manifest.json
+                                            --dtype f16 (default), f32, or native
   llz quf list                              the six QUF pairs and their sizes
   llz quf build <in.gguf> -o <out.gguf>      write a QUF container
   llz quf eval <in.gguf>                    quality table against normal GGUFs
@@ -86,6 +89,7 @@ fn main() {
         "bench" => cmd_bench(rest),
         "bench-kernels" => cmd_bench_kernels(rest),
         "decompile" => cmd_decompile(rest),
+        "unpack" => cmd_unpack(rest),
         "quf" => cmd_quf(rest),
         "version" | "--version" => {
             println!("llz {} (kernels v{})", env!("CARGO_PKG_VERSION"), backend::cpu::kernel_version());
@@ -969,6 +973,49 @@ fn cmd_quf(args: &[String]) -> i32 {
 
 usage: llz quf list | build | eval | decompile");
             2
+        }
+    }
+}
+
+fn cmd_unpack(args: &[String]) -> i32 {
+    let pos = positional(args, &["-o", "--out", "--dtype"]);
+    let model = if let Some(p) = pos.first() {
+        p.as_str()
+    } else {
+        eprintln!("usage: llz unpack <model.gguf|model.quf> -o <dir> [--dtype f16|f32|native]");
+        return 2;
+    };
+    let out = match flag(args, "-o").or_else(|| flag(args, "--out")) {
+        Some(o) => o,
+        None => {
+            eprintln!("error: -o <dir> is required");
+            return 2;
+        }
+    };
+    let mode = match flag(args, "--dtype") {
+        Some(d) => match unpack::Mode::parse(d) {
+            Some(m) => m,
+            None => {
+                eprintln!("error: unknown --dtype `{d}` (expected f16, f32 or native)");
+                return 2;
+            }
+        },
+        None => unpack::Mode::Decoded(quf::DecompileDtype::F16),
+    };
+    match unpack::unpack(model, out, mode) {
+        Ok(r) => {
+            println!(
+                "unpacked {} tensors -> {} ({:.2} MiB, {})",
+                r.tensors,
+                out,
+                r.bytes as f64 / (1024.0 * 1024.0),
+                mode.label()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
         }
     }
 }

@@ -774,3 +774,52 @@ fn a_looped_model_repeats_its_recurrent_blocks_in_the_plan() {
     assert!(err.contains("4 input + 8 recurrent blocks but stores 10"), "{err}");
 }
 
+#[test]
+fn unpack_writes_each_tensor_raw_and_decoded() {
+    use crate::gguf::DType;
+    use crate::quf::{write_gguf, DecompileDtype};
+    use crate::tensor::Tensor;
+    use crate::unpack::{unpack, Mode};
+
+    let dir = std::env::temp_dir().join(format!("llz-unpack-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("in.gguf");
+    let src = src.to_str().unwrap();
+
+    // Two rows of 32 values each, stored as F32 and as Q8_0.
+    let vals: Vec<f32> = (0..64).map(|i| (i as f32 - 31.5) * 0.25).collect();
+    let f32_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let q8_bytes = crate::backend::cpu::quantize_q8_0(&vals);
+    let tensors = vec![
+        ("w.f32".to_string(), DType::F32, vec![32u64, 2], f32_bytes.clone()),
+        ("w.q8".to_string(), DType::Q8_0, vec![32u64, 2], q8_bytes.clone()),
+    ];
+    write_gguf(src, 3, &[], &tensors).unwrap();
+
+    // Native mode: the packed bytes come back unchanged, one file per tensor.
+    let native = dir.join("native");
+    let rep = unpack(src, native.to_str().unwrap(), Mode::Native).unwrap();
+    assert_eq!(rep.tensors, 2);
+    assert_eq!(std::fs::read(native.join("w.f32.bin")).unwrap(), f32_bytes);
+    assert_eq!(std::fs::read(native.join("w.q8.bin")).unwrap(), q8_bytes);
+    let manifest = Json::parse(&std::fs::read_to_string(native.join("manifest.json")).unwrap()).unwrap();
+    let entries = manifest.get("tensors").and_then(|v| v.as_arr()).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].get("type").and_then(|v| v.as_str()), Some("q8_0"));
+    let shape = entries[1].get("shape").and_then(|v| v.as_arr()).unwrap();
+    assert_eq!(shape[0].as_usize(), Some(2)); // rows, numpy order
+    assert_eq!(shape[1].as_usize(), Some(32));
+
+    // Decoded f32 mode: the Q8_0 tensor equals what the runtime's row reader yields.
+    let decoded = dir.join("decoded");
+    unpack(src, decoded.to_str().unwrap(), Mode::Decoded(DecompileDtype::F32)).unwrap();
+    let g = crate::gguf::Gguf::open(src).unwrap();
+    let t = Tensor::load(&g, g.tensor("w.q8").unwrap()).unwrap();
+    let want: Vec<u8> = (0..t.rows).flat_map(|r| t.row_f32(r)).flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(std::fs::read(decoded.join("w.q8.f32")).unwrap(), want);
+    assert_eq!(std::fs::read(decoded.join("w.f32.f32")).unwrap(), f32_bytes);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
