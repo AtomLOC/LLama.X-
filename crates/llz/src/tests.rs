@@ -325,6 +325,47 @@ fn missing_tensors_are_named_at_load() {
 }
 
 #[test]
+fn attention_bias_of_the_wrong_length_is_rejected_at_load() {
+    use crate::tensor::{Tensor, Weight};
+    let tensor = |name: &str, rows: usize, cols: usize| {
+        let t = Tensor { name: name.into(), rows, cols, w: Weight::F32(vec![0.0; rows * cols]) };
+        (name.to_string(), t)
+    };
+    let mut tensors: std::collections::HashMap<_, _> =
+        crate::model::required_names(1).iter().map(|n| tensor(n, 4, 4)).collect();
+    tensors.extend([tensor("blk.0.attn_q.bias", 1, 4)]);
+    crate::model::require_tensors(&tensors, 1).expect("a bias as long as the projection");
+
+    tensors.extend([tensor("blk.0.attn_q.bias", 1, 3)]);
+    let err = crate::model::require_tensors(&tensors, 1).unwrap_err();
+    assert!(err.contains("`blk.0.attn_q.bias` holds 3 values"), "{err}");
+}
+
+#[test]
+fn split_patterns_cut_where_llama_cpp_does() {
+    use crate::tokenizer::Pre;
+    assert_eq!(Pre::Qwen2.split("I'M at 42, ok?\n\n  x"), ["I", "'M", " at", " ", "4", "2", ",", " ok", "?\n\n", " ", " x"]);
+    assert_eq!(Pre::Llama3.split("12345"), ["123", "45"]);
+    assert_eq!(Pre::Gpt2.split("a —b"), ["a", " —", "b"]);
+    // The fallback peels punctuation off first, so the space stays behind.
+    assert_eq!(Pre::Default.split("a —b"), ["a", " ", "—", "b"]);
+    assert_eq!(Pre::SmolLm.split("in 2024"), ["in", " ", "2", "0", "2", "4"]);
+    // A combining vowel sign is not a letter.
+    assert_eq!(Pre::Qwen2.split("कि"), ["क", "ि"]);
+}
+
+#[test]
+fn a_character_split_across_tokens_is_held_until_whole() {
+    let mut s = crate::tokenizer::Utf8Stream::default();
+    assert_eq!(s.push(b"a\xE2\x80"), "a");
+    assert_eq!(s.push(b"\x99b"), "\u{2019}b");
+    assert_eq!(s.push(b"\xFF\xC3"), "\u{FFFD}");
+    assert_eq!(s.push(b"\xA9"), "é");
+    assert_eq!(s.push(b"\xC3"), "");
+    assert_eq!(s.finish(), "\u{FFFD}");
+}
+
+#[test]
 fn quf_container_parses_and_rejects_out_of_range_streams() {
     let g = Gguf::parse(tiny_quf(18)).expect("valid quf");
     assert_eq!(g.quf, Some(0));
@@ -635,15 +676,16 @@ fn quf_tensors_fall_back_instead_of_panicking() {
 
 
 #[test]
-fn fused_pair_round_is_bit_identical_per_token() {
-    // The prefill primitive: several matrices, two activations, one pool round.
-    // Each output must equal what the one-token fused round would have produced,
-    // exactly - the batching changes load traffic, not arithmetic.
+fn batched_prefill_matches_one_token_at_a_time() {
+    // Several matrices against a batch wider than one kernel pass. Each output
+    // must equal the single-vector result exactly: batching changes how often
+    // the weights are read, not the arithmetic.
     use crate::backend::cpu::{quantize_q4_0, quantize_q8_0, Cpu};
+    use crate::gguf::DType;
     use crate::tensor::{Tensor, Weight};
 
-    let cols = 96usize;
-    let rows = [7usize, 3, 5];
+    let cols = 512usize;
+    let n = 11usize;
     let mut seed = 0xfeed_abcd_u64;
     let mut next = || {
         seed ^= seed << 13;
@@ -651,35 +693,38 @@ fn fused_pair_round_is_bit_identical_per_token() {
         seed ^= seed << 17;
         (seed >> 40) as f32 / 200.0 - 1.0
     };
-    let a: Vec<f32> = (0..cols).map(|_| next()).collect();
-    let b: Vec<f32> = (0..cols).map(|_| next()).collect();
-    let mut mk = |r: usize, q8: bool| -> Tensor {
-        let w: Vec<f32> = (0..r * cols).map(|_| next()).collect();
-        let w = if q8 { Weight::Q8_0(quantize_q8_0(&w)) } else { Weight::Q4_0(quantize_q4_0(&w)) };
-        Tensor { name: format!("m{r}"), rows: r, cols, w }
-    };
-    let ts = [mk(rows[0], false), mk(rows[1], true), mk(rows[2], false)];
+    let x: Vec<f32> = (0..n * cols).map(|_| next()).collect();
+    let mk = |rows: usize, w: Weight| Tensor { name: format!("m{rows}"), rows, cols, w };
+    let q4: Vec<f32> = (0..7 * cols).map(|_| next()).collect();
+    let q8: Vec<f32> = (0..3 * cols).map(|_| next()).collect();
+    // Any bytes make a valid Q4_K block; only the two block scales must be finite.
+    let mut k: Vec<u8> = (0..5 * cols / 256 * 144).map(|i| (i * 37 + 11) as u8).collect();
+    for block in k.chunks_exact_mut(144) {
+        block[..4].copy_from_slice(&[0x00, 0x20, 0x00, 0x24]);
+    }
+    let ts = [
+        mk(7, Weight::Q4_0(quantize_q4_0(&q4))),
+        mk(3, Weight::Q8_0(quantize_q8_0(&q8))),
+        mk(5, Weight::K(DType::Q4K, k)),
+    ];
 
     for threads in [1usize, 4] {
         let cpu = Cpu::new(threads);
-        let (mut qa, mut qb) = (vec![0u8; cols / 32 * 34], vec![0u8; cols / 32 * 34]);
-        cpu.quantize_act(&a, &mut qa);
-        cpu.quantize_act(&b, &mut qb);
-
-        let mut sa: Vec<Vec<f32>> = rows.iter().map(|r| vec![0.0f32; *r]).collect();
-        let mut sb: Vec<Vec<f32>> = rows.iter().map(|r| vec![0.0f32; *r]).collect();
-        let mut outs_a: Vec<&mut [f32]> = sa.iter_mut().map(|v| v.as_mut_slice()).collect();
-        let mut outs_b: Vec<&mut [f32]> = sb.iter_mut().map(|v| v.as_mut_slice()).collect();
-        let refs: Vec<&Tensor> = ts.iter().collect();
-        cpu.gemv_multi_pair_prepared(&refs, &qa, &qb, &mut outs_a, &mut outs_b);
+        let bytes = cols / 32 * 34;
+        let mut xq = vec![0u8; n * bytes];
+        for (row, out) in x.chunks_exact(cols).zip(xq.chunks_exact_mut(bytes)) {
+            cpu.quantize_act(row, out);
+        }
+        let mut got: Vec<Vec<f32>> = ts.iter().map(|t| vec![0.0f32; t.rows * n]).collect();
+        let mut outs: Vec<&mut [f32]> = got.iter_mut().map(|v| v.as_mut_slice()).collect();
+        cpu.gemm_prepared(&ts.iter().collect::<Vec<_>>(), &xq, n, &mut outs);
 
         for (i, t) in ts.iter().enumerate() {
-            let mut one_a = vec![0.0f32; rows[i]];
-            let mut one_b = vec![0.0f32; rows[i]];
-            cpu.gemv_prepared(t, &qa, &mut one_a);
-            cpu.gemv_prepared(t, &qb, &mut one_b);
-            assert_eq!(one_a, sa[i], "matrix {i} token a at {threads} thread(s)");
-            assert_eq!(one_b, sb[i], "matrix {i} token b at {threads} thread(s)");
+            for (v, row) in xq.chunks_exact(bytes).enumerate() {
+                let mut one = vec![0.0f32; t.rows];
+                cpu.gemv_prepared(t, row, &mut one);
+                assert_eq!(one, got[i][v * t.rows..(v + 1) * t.rows], "matrix {i} token {v} at {threads} thread(s)");
+            }
         }
     }
 }

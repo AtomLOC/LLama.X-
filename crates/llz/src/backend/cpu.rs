@@ -18,6 +18,19 @@ mod ffi {
         pub fn llz_dequantize_q8_0(src: *const u8, out: *mut f32, n: usize);
         pub fn llz_dequantize_q2_0(src: *const u8, out: *mut f32, n: usize);
         pub fn llz_dequantize_q3_0(src: *const u8, out: *mut f32, n: usize);
+        pub fn llz_dequantize_k(src: *const u8, out: *mut f32, n: usize, qtype: u32);
+        #[allow(clippy::too_many_arguments)]
+        pub fn llz_gemm(
+            w: *const u8,
+            xq8: *const u8,
+            y: *mut f32,
+            n_out: usize,
+            k: usize,
+            n_rhs: usize,
+            stride: usize,
+            qtype: u32,
+        );
+        pub fn llz_gemv_k(w: *const u8, xq8: *const u8, y: *mut f32, n_out: usize, k: usize, qtype: u32);
         // QUF byte-size helpers exported by the Zig side; the Goose planner
         // binds these by name, so they stay declared even when unused here.
         #[allow(dead_code)]
@@ -168,6 +181,12 @@ pub fn dequant_q3_0(src: &[u8], out: &mut [f32]) {
     unsafe { ffi::llz_dequantize_q3_0(src.as_ptr(), out.as_mut_ptr(), out.len()) }
 }
 
+/// `out.len()` is a multiple of 256 and `dtype` a K-quant.
+pub fn dequant_k(src: &[u8], out: &mut [f32], dtype: DType) {
+    assert!(dtype.is_k() && out.len().is_multiple_of(256) && src.len() >= dtype.row_bytes(out.len()));
+    unsafe { ffi::llz_dequantize_k(src.as_ptr(), out.as_mut_ptr(), out.len(), dtype.id()) }
+}
+
 /// Bytes per 32-value block of a single-stage format.
 pub fn block_bytes(dtype: DType) -> usize {
     match dtype {
@@ -247,7 +266,7 @@ pub struct Task {
     pub y: usize,
     pub rows: usize,
     pub k: usize,
-    /// QUF scheme id for kind 6; unused otherwise.
+    /// QUF scheme id for kind 6, GGUF type id for kind 7; unused otherwise.
     pub aux: u8,
     /// Second activation/output pair for the paired kernels (kinds 10/11).
     /// Zero on every single-token task.
@@ -271,6 +290,26 @@ impl Task {
             3 => ffi::llz_gemv_f16(self.w as *const u8, self.x as *const f32, self.y as *mut f32, self.rows, self.k),
             4 => ffi::llz_gemv_q2_0(self.w as *const u8, self.x as *const u8, self.y as *mut f32, self.rows, self.k),
             5 => ffi::llz_gemv_q3_0(self.w as *const u8, self.x as *const u8, self.y as *mut f32, self.rows, self.k),
+            7 => ffi::llz_gemv_k(
+                self.w as *const u8,
+                self.x as *const u8,
+                self.y as *mut f32,
+                self.rows,
+                self.k,
+                self.aux as u32,
+            ),
+            // `x2` carries the vector count and `y2` the output stride.
+            8 => ffi::llz_gemm(
+                self.w as *const u8,
+                self.x as *const u8,
+                self.y as *mut f32,
+                self.rows,
+                self.k,
+                self.x2,
+                self.y2,
+                self.aux as u32,
+            ),
+            13 => crate::kquant::gemv(DType::from_u32(self.aux as u32), self.w, self.x, self.y, self.rows, self.k),
             10 => ffi::llz_gemv_q4_0_pair(
                 self.w as *const u8,
                 self.x as *const u8,
@@ -509,6 +548,9 @@ enum KKind {
     Q3_0,
     F32,
     F16,
+    /// A K-quant or IQ block format. Q2_K..Q6_K run in the Zig kernel (id 7); the
+    /// IQ quants and Q8_K run in `kquant` (id 13). The GGML type id is `aux`.
+    K(DType),
 }
 
 impl KKind {
@@ -520,6 +562,8 @@ impl KKind {
             KKind::F16 => 3,
             KKind::Q2_0 => 4,
             KKind::Q3_0 => 5,
+            KKind::K(d) if d.is_k() => 7,
+            KKind::K(_) => 13,
         }
     }
 
@@ -531,7 +575,16 @@ impl KKind {
             DType::Q3_0 => Some(KKind::Q3_0),
             DType::F32 => Some(KKind::F32),
             DType::F16 => Some(KKind::F16),
+            d if d.is_k() || d.decoded_in_rust() => Some(KKind::K(d)),
             _ => None,
+        }
+    }
+
+    /// The task field that picks a variant within one kernel id.
+    fn aux(self) -> u8 {
+        match self {
+            KKind::K(d) => d.id() as u8,
+            _ => 0,
         }
     }
 
@@ -543,6 +596,7 @@ impl KKind {
             KKind::Q3_0 => k / 32 * 14,
             KKind::F32 => k * 4,
             KKind::F16 => k * 2,
+            KKind::K(d) => d.row_bytes(k),
         }
     }
 }
@@ -646,7 +700,7 @@ impl Cpu {
         match &w.w {
             Weight::F32(v) => self.dispatch(v.as_ptr() as usize, x.as_ptr() as usize, y.as_mut_ptr() as usize, w.rows, w.cols, KKind::F32),
             Weight::F16(v) => self.dispatch(v.as_ptr() as usize, x.as_ptr() as usize, y.as_mut_ptr() as usize, w.rows, w.cols, KKind::F16),
-            Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) => {
+            Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) | Weight::K(..) => {
                 let qbytes = w.cols / 32 * 34;
                 assert!(scratch.len() >= qbytes, "q8 scratch too small");
                 unsafe { ffi::llz_quantize_q8_0(x.as_ptr(), scratch.as_mut_ptr(), w.cols) };
@@ -691,6 +745,7 @@ impl Cpu {
             .map(|w| match &w.w {
                 Weight::Q4_0(_) => Some(KKind::Q4_0),
                 Weight::Q8_0(_) => Some(KKind::Q8_0),
+                Weight::K(d, _) => Some(KKind::K(*d)),
                 // Matched on the variant, not on `dtype()`: a QUF tensor reports
                 // its *base* dtype, so a dtype check sent QUF rows down this path
                 // and then `raw()` returned None - a panic on every `.quf` model.
@@ -738,7 +793,7 @@ impl Cpu {
                     y: (y.as_mut_ptr() as usize) + row0 * 4,
                     rows: row1 - row0,
                     k,
-                    aux: 0,
+                    aux: kind.aux(),
                     x2: 0,
                     y2: 0,
                     x3: 0, x4: 0, y3: 0, y4: 0,
@@ -749,66 +804,58 @@ impl Cpu {
         self.dispatch_tasks(&tasks[..count]);
     }
 
-    /// Several matrices against **two** already-quantized activations, published
-    /// as a single pool round.
-    ///
-    /// This is the prefill shape: the same weights serve two prompt tokens, so
-    /// the weight stream is read once for both and the pool sees one barrier
-    /// instead of one per matrix per token. Bit-identical per token to two
-    /// `gemv_multi_prepared` calls: each row's dot keeps its block and lane order.
-    // The chunk-2 prefill path in `model.rs` is the intended caller; until it
-    // lands, the only users are the bit-exactness tests, which the bin target
-    // cannot see, so this would otherwise read as dead code.
-    #[allow(dead_code)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn gemv_multi_pair_prepared(
-        &self,
-        ws: &[&Tensor],
-        xa: &[u8],
-        xb: &[u8],
-        ya: &mut [&mut [f32]],
-        yb: &mut [&mut [f32]],
-    ) {
-        assert_eq!(ws.len(), ya.len(), "gemv_multi_pair_prepared: one output per matrix");
-        assert_eq!(ws.len(), yb.len(), "gemv_multi_pair_prepared: one output per matrix");
-        let kinds: Option<Vec<KKind>> = ws
+    /// Several matrices against `n` already-quantized activations, published as
+    /// a single pool round. This is the prefill shape: `xq` holds the `n`
+    /// vectors one after another, and `ys[i]` receives `n` outputs of
+    /// `ws[i].rows` each. The weights are read once per `RHS` vectors instead of
+    /// once per vector, and every output equals its `gemv_prepared` result.
+    pub fn gemm_prepared(&self, ws: &[&Tensor], xq: &[u8], n: usize, ys: &mut [&mut [f32]]) {
+        assert_eq!(ws.len(), ys.len(), "gemm_prepared: one output per matrix");
+        if n == 0 || ws.is_empty() {
+            return;
+        }
+        let k = ws[0].cols;
+        for (w, y) in ws.iter().zip(ys.iter()) {
+            assert_eq!(w.cols, k, "gemm_prepared needs a shared activation width");
+            assert!(y.len() >= w.rows * n, "gemm_prepared output rows");
+        }
+        let xbytes = xq.len() / n;
+        let kinds: Option<Vec<(u8, &[u8])>> = ws
             .iter()
-            .map(|w| match &w.w {
-                Weight::Q4_0(_) => Some(KKind::Q4_0),
-                Weight::Q8_0(_) => Some(KKind::Q8_0),
-                _ => None,
+            .map(|w| {
+                let id = match &w.w {
+                    Weight::Q4_0(_) => DType::Q4_0,
+                    Weight::Q8_0(_) => DType::Q8_0,
+                    Weight::K(d, _) if d.is_k() => *d,
+                    _ => return None,
+                };
+                Some((id.id() as u8, w.w.raw().expect("raw blocks")))
             })
             .collect();
         let Some(kinds) = kinds else {
-            // No paired kernel for this format: two prepared passes per matrix.
-            for (w, y) in ws.iter().zip(ya.iter_mut()) {
-                self.gemv_prepared(w, xa, y);
-            }
-            for (w, y) in ws.iter().zip(yb.iter_mut()) {
-                self.gemv_prepared(w, xb, y);
+            // No batched kernel for this format: one prepared pass per vector.
+            for (w, y) in ws.iter().zip(ys.iter_mut()) {
+                for (x, out) in xq.chunks_exact(xbytes).zip(y.chunks_exact_mut(w.rows)) {
+                    self.gemv_prepared(w, x, out);
+                }
             }
             return;
         };
-        let k = ws[0].cols;
-        for ((w, ya), yb) in ws.iter().zip(ya.iter()).zip(yb.iter()) {
-            assert_eq!(w.cols, k, "gemv_multi_pair_prepared needs a shared activation width");
-            assert!(ya.len() >= w.rows && yb.len() >= w.rows, "output rows");
-        }
         let total_rows: usize = ws.iter().map(|w| w.rows).sum();
-        let work = total_rows.saturating_mul(k);
+        let work = total_rows.saturating_mul(k).saturating_mul(n);
         let want = if work < self.par_threshold { 1 } else { self.threads };
         let budget = (want * self.chunks_per_thread).clamp(1, MAX_TASKS);
         let mut tasks =
             [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 };
                 MAX_TASKS];
         let mut count = 0usize;
-        for (i, ((w, ya), yb)) in ws.iter().zip(ya.iter_mut()).zip(yb.iter_mut()).enumerate() {
-            let kind = kinds[i];
-            let rb = kind.block_bytes(k);
+        for (i, (w, y)) in ws.iter().zip(ys.iter_mut()).enumerate() {
+            let (id, raw) = kinds[i];
+            let rb = raw.len() / w.rows;
             let share = budget * w.rows / total_rows.max(1);
-            let chunks = share.max(1).min(w.rows).min(MAX_TASKS - count);
-            let raw = w.w.raw().expect("raw blocks");
-            let pair_kind = if matches!(kind, KKind::Q4_0) { 10u8 } else { 11u8 };
+            // Leave a task for every matrix still to be queued.
+            let room = MAX_TASKS - count - (ws.len() - i - 1);
+            let chunks = share.max(1).min(w.rows).min(room);
             for c in 0..chunks {
                 let row0 = w.rows * c / chunks;
                 let row1 = w.rows * (c + 1) / chunks;
@@ -816,16 +863,16 @@ impl Cpu {
                     continue;
                 }
                 tasks[count] = Task {
-                    kind: pair_kind,
+                    kind: 8,
                     w: (raw.as_ptr() as usize) + row0 * rb,
                     w2: 0,
-                    x: xa.as_ptr() as usize,
-                    y: (ya.as_mut_ptr() as usize) + row0 * 4,
+                    x: xq.as_ptr() as usize,
+                    y: (y.as_mut_ptr() as usize) + row0 * 4,
                     rows: row1 - row0,
                     k,
-                    aux: 0,
-                    x2: xb.as_ptr() as usize,
-                    y2: (yb.as_mut_ptr() as usize) + row0 * 4,
+                    aux: id,
+                    x2: n,
+                    y2: w.rows,
                     x3: 0, x4: 0, y3: 0, y4: 0,
                 };
                 count += 1;
@@ -837,7 +884,7 @@ impl Cpu {
     /// GEMV against activations already quantized by `quantize_act`.
     pub fn gemv_prepared(&self, w: &Tensor, xq: &[u8], y: &mut [f32]) {
         match &w.w {
-            Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) => {
+            Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) | Weight::K(..) => {
                 let kind = KKind::from_dtype(w.w.dtype()).expect("block dtype");
                 let raw = w.w.raw().expect("raw blocks");
                 self.dispatch(raw.as_ptr() as usize, xq.as_ptr() as usize, y.as_mut_ptr() as usize, w.rows, w.cols, kind);
@@ -1076,7 +1123,7 @@ impl Cpu {
     pub fn is_quantized(&self, w: &Tensor) -> bool {
         matches!(
             w.w,
-            Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) | Weight::Quf { .. }
+            Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) | Weight::K(..) | Weight::Quf { .. }
         )
     }
 
@@ -1085,7 +1132,7 @@ impl Cpu {
         let want = if work < self.par_threshold { 1 } else { self.threads };
         let chunks = (want * self.chunks_per_thread).min(n_out).clamp(1, MAX_TASKS);
         if chunks == 1 {
-            let t = Task { kind: kind.id(), w, w2: 0, x, y, rows: n_out, k, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 };
+            let t = Task { kind: kind.id(), w, w2: 0, x, y, rows: n_out, k, aux: kind.aux(), x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 };
             unsafe { t.run() };
             return;
         }
@@ -1105,6 +1152,7 @@ impl Cpu {
                 KKind::Q3_0 => (w as *const u8).wrapping_add(row0 * kind.block_bytes(k)) as usize,
                 KKind::F32 => (w as *const f32).wrapping_add(row0 * k) as usize,
                 KKind::F16 => (w as *const u8).wrapping_add(row0 * k * 2) as usize,
+                KKind::K(_) => (w as *const u8).wrapping_add(row0 * kind.block_bytes(k)) as usize,
             };
             tasks[count] = Task {
                 kind: kind.id(),
@@ -1114,7 +1162,7 @@ impl Cpu {
                 y: (y as *mut f32).wrapping_add(row0) as usize,
                 rows,
                 k,
-                aux: 0,
+                aux: kind.aux(),
                 x2: 0,
                 y2: 0,
                 x3: 0, x4: 0, y3: 0, y4: 0,

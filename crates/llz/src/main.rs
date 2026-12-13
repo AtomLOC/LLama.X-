@@ -3,12 +3,16 @@
 mod backend;
 mod bench;
 mod gguf;
+mod iq;
+mod iq_tables;
 mod json;
+mod kquant;
 mod model;
 mod quf;
 mod sampler;
 mod tensor;
 mod tokenizer;
+mod unicode;
 
 #[cfg(test)]
 mod tests;
@@ -485,8 +489,9 @@ fn cmd_run(args: &[String]) -> i32 {
     let mut text = String::new();
     let tok = runner.model.tok.clone();
     let t = Instant::now();
-    let on_tok = |id: u32, text: &mut String| {
-        let piece = tok.decode(&[id], false);
+    let mut utf8 = tokenizer::Utf8Stream::default();
+    let mut on_tok = |id: u32, text: &mut String| {
+        let piece = utf8.push(&tok.decode_bytes(&[id], false));
         text.push_str(&piece);
         if stream {
             print!("{piece}");
@@ -532,6 +537,11 @@ fn cmd_run(args: &[String]) -> i32 {
     } else {
         runner.generate(&prompt_ids, &params, |id| on_tok(id, &mut text))
     };
+    let tail = utf8.finish();
+    text.push_str(&tail);
+    if stream {
+        print!("{tail}");
+    }
     let wall = t.elapsed().as_secs_f64();
     if stream {
         println!();
@@ -653,14 +663,20 @@ fn run_one_model(
     let mut runner = Runner::new(model, n_ctx);
     let tok = runner.model.tok.clone();
     let mut text = String::new();
+    let mut utf8 = tokenizer::Utf8Stream::default();
     let (_ids, stats) = runner.generate(&prompt_ids, &params, |id| {
-        let piece = tok.decode(&[id], false);
+        let piece = utf8.push(&tok.decode_bytes(&[id], false));
         text.push_str(&piece);
         if stream {
             print!("{piece}");
             let _ = std::io::stdout().flush();
         }
     });
+    let tail = utf8.finish();
+    text.push_str(&tail);
+    if stream {
+        print!("{tail}");
+    }
     if stream {
         println!();
     }

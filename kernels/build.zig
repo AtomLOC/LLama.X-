@@ -21,14 +21,19 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib);
 
     // Shared build for the Goose runtime, which loads it by name at startup.
+    // The kernels keep per-thread scratch, and thread-local storage in a DLL is
+    // only set up when a C runtime is linked in; on Windows that is MSVC's.
+    var query = target.query;
+    if (target.result.os.tag == .windows) query.abi = .msvc;
     const shared = b.addLibrary(.{
         .name = "llz_kernels_g",
         .linkage = .dynamic,
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/root.zig"),
-            .target = target,
+            .target = b.resolveTargetQuery(query),
             .optimize = optimize,
             .pic = true,
+            .link_libc = true,
         }),
     });
     b.installArtifact(shared);

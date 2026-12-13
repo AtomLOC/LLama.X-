@@ -6,7 +6,16 @@ pipeline: GGUF metadata, a SentencePiece-style vocabulary, quantized tensors
 (Q4_0 and Q8_0) and the transformer graph. The weights are random, so the text
 is gibberish - correctness is checked by comparing runs, not by fluency.
 
-usage: python tools/make_tiny_gguf.py <out.gguf> [--quant q4_0|q8_0|f32]
+The K-quants and IQ quants need dimensions that are multiples of 256 (IQ4_NL
+needs 32), so `--wide` widens the model to 256 embedding and 512 FFN. Their
+blocks are random but valid (finite scales), which makes every code, scale and
+grid index reachable. `--ref-f32` writes an f32 twin of the same weights, decoded
+by gguf-py; gguf-py only decodes Q2_K to Q6_K, so the twin is limited to those.
+
+usage: python tools/make_tiny_gguf.py <out.gguf> [--quant q4_0|q8_0|f32|<type>]
+                                       [--wide] [--ref-f32 twin.gguf]
+  <type> is any of: q2_k q3_k q4_k q5_k q6_k q8_k iq2_xxs iq2_xs iq2_s iq3_xxs
+                    iq3_s iq1_s iq1_m iq4_nl iq4_xs
 """
 import argparse
 import math
@@ -44,6 +53,56 @@ def quantize_q4_0(values):
     return bytes(out)
 
 
+# Random-block quants: GGML type id, values per block, bytes per block, and the
+# byte offsets of the f16 scales that must stay finite (the rest is any bit pattern).
+K_QUANTS = {
+    "q2_k": (10, 256, 84, (80, 82)),
+    "q3_k": (11, 256, 110, (108,)),
+    "q4_k": (12, 256, 144, (0, 2)),
+    "q5_k": (13, 256, 176, (0, 2)),
+    "q6_k": (14, 256, 210, (208,)),
+    "q8_k": (15, 256, 292, ()),  # f32 scale at byte 0, set below
+    "iq2_xxs": (16, 256, 66, (0,)),
+    "iq2_xs": (17, 256, 74, (0,)),
+    "iq3_xxs": (18, 256, 98, (0,)),
+    "iq1_s": (19, 256, 50, (0,)),
+    "iq4_nl": (20, 32, 18, (0,)),
+    "iq3_s": (21, 256, 110, (0,)),
+    "iq2_s": (22, 256, 82, (0,)),
+    "iq4_xs": (23, 256, 136, (0,)),
+    "iq1_m": (29, 256, 56, ()),  # no d field; bit 14 of its scale word is cleared
+}
+# gguf-py has a decoder for these, so only they can write a --ref-f32 twin.
+GGUF_PY_DECODES = {"q2_k", "q3_k", "q4_k", "q5_k", "q6_k"}
+
+
+def random_k_blocks(rnd, n_values, dtype):
+    """Random blocks with finite scales. Any other bit pattern is a legal block,
+    so this reaches every code, scale, high bit and grid index."""
+    _, bs, nbytes, scale_at = K_QUANTS[dtype]
+    out = bytearray()
+    for _ in range(n_values // bs):
+        blk = bytearray(rnd.getrandbits(8) for _ in range(nbytes))
+        for at in scale_at:
+            blk[at:at + 2] = struct.pack("<e", rnd.uniform(0.001, 0.01))
+        if dtype == "q8_k":
+            blk[0:4] = struct.pack("<f", rnd.uniform(0.001, 0.01))
+        if dtype == "iq1_m":
+            blk[55] &= 0xBF  # bit 14 of the last scale word is the f16 exponent's top bit
+        out += blk
+    return bytes(out)
+
+
+def decode_k_blocks(data, rows, dtype):
+    """Reference decode by gguf-py, as a flat list of f32 values."""
+    import numpy as np
+    import gguf
+
+    qt = gguf.GGMLQuantizationType(K_QUANTS[dtype][0])
+    raw = np.frombuffer(data, dtype=np.uint8).reshape(rows, -1)
+    return gguf.quants.dequantize(raw, qt).astype(np.float32).reshape(-1).tolist()
+
+
 def quantize_q8_0(values):
     out = bytearray()
     for b in range(0, len(values), 32):
@@ -60,7 +119,19 @@ def quantize_q8_0(values):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
-    ap.add_argument("--quant", default="q4_0", choices=["q4_0", "q8_0", "f32"])
+    ap.add_argument(
+        "--quant", default="q4_0", choices=["q4_0", "q8_0", "f32", *K_QUANTS]
+    )
+    ap.add_argument(
+        "--wide",
+        action="store_true",
+        help="embedding 256 and FFN 512, so K-quant blocks divide every weight",
+    )
+    ap.add_argument(
+        "--ref-f32",
+        metavar="TWIN",
+        help="with a K-quant, also write an f32 twin whose weights are the decoded blocks",
+    )
     ap.add_argument("--seed", type=int, default=11)
     ap.add_argument(
         "--loop",
@@ -77,9 +148,13 @@ def main():
 
     rnd = random.Random(args.seed)
     n_layer, n_head, n_kv, n_embd, n_ff, n_ctx = 4, 4, 2, 128, 352, 512
+    if args.wide:
+        n_embd, n_ff = 256, 512
     head_dim = n_embd // n_head
     dtype = args.quant
-    type_id = {"f32": 0, "q4_0": 2, "q8_0": 8}[dtype]
+    type_id = {"f32": 0, "q4_0": 2, "q8_0": 8, **{k: v[0] for k, v in K_QUANTS.items()}}[dtype]
+    if dtype in K_QUANTS and n_embd % K_QUANTS[dtype][1]:
+        sys.exit(f"{dtype} needs --wide: every weight's column count must be a multiple of {K_QUANTS[dtype][1]}")
 
     # Which stored block runs at each step. A plain model walks its blocks once;
     # a looped one repeats the middle group and keeps a KV row set per
@@ -187,35 +262,60 @@ def main():
             return out
         raise ValueError(ty)
 
-    header = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kvs))
-    for key, ty, v in kvs:
-        header += put_str(key) + struct.pack("<I", ty) + put_val(ty, v)
+    def build(encoded):
+        """The complete file image for one set of (type id, bytes) per tensor."""
+        header = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kvs))
+        for key, ty, v in kvs:
+            header += put_str(key) + struct.pack("<I", ty) + put_val(ty, v)
+        offset = 0
+        infos = b""
+        blobs = []
+        for (name, rows, cols, _), (tid, data) in zip(tensors, encoded):
+            infos += put_str(name) + struct.pack("<I", 2) + struct.pack("<QQ", cols, rows)
+            infos += struct.pack("<I", tid) + struct.pack("<Q", offset)
+            blobs.append((offset, data))
+            offset += len(data)
+        out = bytearray(header + infos)
+        while len(out) % 32:
+            out.append(0)
+        data_start = len(out)
+        out.extend(b"\0" * offset)
+        for off, data in blobs:
+            out[data_start + off:data_start + off + len(data)] = data
+        return bytes(out)
 
-    offset = 0
-    infos = b""
-    blobs = []
-    for name, rows, cols, vals in tensors:
+    # K-quants apply to weight matrices only; norms stay f32, as llama.cpp does.
+    def is_k_weight(name, rows):
+        return dtype in K_QUANTS and rows > 1 and not name.endswith("norm.weight")
+
+    def encode(name, rows, cols, vals):
+        """(type id, bytes) of one tensor under the chosen quant."""
+        if is_k_weight(name, rows):
+            return type_id, random_k_blocks(rnd, rows * cols, dtype)
         if dtype == "q4_0":
-            data = quantize_q4_0(vals)
-        elif dtype == "q8_0":
-            data = quantize_q8_0(vals)
-        else:
-            data = struct.pack(f"<{len(vals)}f", *vals)
-        infos += put_str(name) + struct.pack("<I", 2) + struct.pack("<QQ", cols, rows)
-        infos += struct.pack("<I", type_id) + struct.pack("<Q", offset)
-        blobs.append((offset, data))
-        offset += len(data)
+            return 2, quantize_q4_0(vals)
+        if dtype == "q8_0":
+            return 8, quantize_q8_0(vals)
+        return 0, struct.pack(f"<{len(vals)}f", *vals)
 
-    out = bytearray(header + infos)
-    while len(out) % 32:
-        out.append(0)
-    data_start = len(out)
-    out.extend(b"\0" * offset)
-    for off, data in blobs:
-        out[data_start + off:data_start + off + len(data)] = data
-
+    encoded = [encode(*t) for t in tensors]
+    out = build(encoded)
     with open(args.out, "wb") as f:
         f.write(out)
+    if args.ref_f32:
+        if dtype in K_QUANTS and dtype not in GGUF_PY_DECODES:
+            sys.exit(f"--ref-f32: gguf-py cannot decode {dtype}; use the llama.cpp oracle instead")
+        # The same file with every K weight replaced by its gguf-py decoding.
+        twin = []
+        for (name, rows, cols, _), (tid, blob) in zip(tensors, encoded):
+            if is_k_weight(name, rows):
+                flat = decode_k_blocks(blob, rows, dtype)
+                twin.append((0, struct.pack(f"<{len(flat)}f", *flat)))
+            else:
+                twin.append((tid, blob))
+        with open(args.ref_f32, "wb") as f:
+            f.write(build(twin))
+        print(f"wrote f32 twin {args.ref_f32}")
     shape = f", {len(plan)} applications over {n_stored} blocks" if loop else ""
     print(
         f"wrote {args.out}: {len(out)} bytes, {len(tensors)} tensors, {N_VOCAB} tokens, "

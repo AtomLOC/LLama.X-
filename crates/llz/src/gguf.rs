@@ -46,6 +46,15 @@ pub enum DType {
     Q5K,
     Q6K,
     Q8K,
+    IQ2XXS,
+    IQ2XS,
+    IQ3XXS,
+    IQ1S,
+    IQ4NL,
+    IQ3S,
+    IQ2S,
+    IQ4XS,
+    IQ1M,
     Bf16,
     Other(u32),
 }
@@ -69,6 +78,15 @@ impl DType {
             13 => DType::Q5K,
             14 => DType::Q6K,
             15 => DType::Q8K,
+            16 => DType::IQ2XXS,
+            17 => DType::IQ2XS,
+            18 => DType::IQ3XXS,
+            19 => DType::IQ1S,
+            20 => DType::IQ4NL,
+            21 => DType::IQ3S,
+            22 => DType::IQ2S,
+            23 => DType::IQ4XS,
+            29 => DType::IQ1M,
             30 => DType::Bf16,
             other => DType::Other(other),
         }
@@ -92,6 +110,15 @@ impl DType {
             DType::Q5K => "q5_k",
             DType::Q6K => "q6_k",
             DType::Q8K => "q8_k",
+            DType::IQ2XXS => "iq2_xxs",
+            DType::IQ2XS => "iq2_xs",
+            DType::IQ3XXS => "iq3_xxs",
+            DType::IQ1S => "iq1_s",
+            DType::IQ4NL => "iq4_nl",
+            DType::IQ3S => "iq3_s",
+            DType::IQ2S => "iq2_s",
+            DType::IQ4XS => "iq4_xs",
+            DType::IQ1M => "iq1_m",
             DType::Bf16 => "bf16",
             DType::Other(_) => "unknown",
         }
@@ -126,21 +153,61 @@ impl DType {
             DType::Q5K => n / 256 * 176,
             DType::Q6K => n / 256 * 210,
             DType::Q8K => n / 256 * 292,
+            DType::IQ2XXS => n / 256 * 66,
+            DType::IQ2XS => n / 256 * 74,
+            DType::IQ3XXS => n / 256 * 98,
+            DType::IQ1S => n / 256 * 50,
+            DType::IQ4NL => n / 32 * 18,
+            DType::IQ3S => n / 256 * 110,
+            DType::IQ2S => n / 256 * 82,
+            DType::IQ4XS => n / 256 * 136,
+            DType::IQ1M => n / 256 * 56,
             DType::Other(_) => n * 4,
         }
     }
 
     pub fn supported(&self) -> bool {
+        matches!(self, DType::F32 | DType::F16 | DType::Q4_0 | DType::Q8_0 | DType::Q2_0 | DType::Q3_0)
+            || self.is_k()
+            || self.decoded_in_rust()
+    }
+
+    /// llama.cpp's 256-value super-block formats that the Zig kernels run in
+    /// place. Q8_K is decoded in Rust instead (see `decoded_in_rust`).
+    pub fn is_k(&self) -> bool {
+        matches!(self, DType::Q2K | DType::Q3K | DType::Q4K | DType::Q5K | DType::Q6K)
+    }
+
+    /// The IQ quants: grid-indexed formats, decoded by `iq.rs`.
+    pub fn is_iq(&self) -> bool {
         matches!(
             self,
-            DType::F32 | DType::F16 | DType::Q4_0 | DType::Q8_0 | DType::Q2_0 | DType::Q3_0
+            DType::IQ2XXS
+                | DType::IQ2XS
+                | DType::IQ3XXS
+                | DType::IQ1S
+                | DType::IQ4NL
+                | DType::IQ3S
+                | DType::IQ2S
+                | DType::IQ4XS
+                | DType::IQ1M
         )
     }
 
-    /// 32-value block formats, which require a column count that is a multiple
-    /// of the block size.
-    pub fn is_block(&self) -> bool {
-        matches!(self, DType::Q4_0 | DType::Q8_0 | DType::Q2_0 | DType::Q3_0)
+    /// Formats `kquant` decodes and multiplies in Rust: the IQ quants, plus Q8_K
+    /// (it is the reference's activation scratch type, not a stored weight).
+    pub fn decoded_in_rust(&self) -> bool {
+        self.is_iq() || *self == DType::Q8K
+    }
+
+    /// Values per block for the block formats, which require a column count
+    /// that is a multiple of it. 1 for the dense types.
+    pub fn block_values(&self) -> usize {
+        match self {
+            DType::Q4_0 | DType::Q8_0 | DType::Q2_0 | DType::Q3_0 | DType::IQ4NL => 32,
+            _ if self.is_k() || self.decoded_in_rust() => 256,
+            _ => 1,
+        }
     }
 
     /// The value stored in a GGUF tensor-info record.
@@ -160,6 +227,15 @@ impl DType {
             DType::Q5K => 13,
             DType::Q6K => 14,
             DType::Q8K => 15,
+            DType::IQ2XXS => 16,
+            DType::IQ2XS => 17,
+            DType::IQ3XXS => 18,
+            DType::IQ1S => 19,
+            DType::IQ4NL => 20,
+            DType::IQ3S => 21,
+            DType::IQ2S => 22,
+            DType::IQ4XS => 23,
+            DType::IQ1M => 29,
             DType::Bf16 => 30,
             DType::Q2_0 => 40,
             DType::Q3_0 => 41,
@@ -644,9 +720,10 @@ impl Gguf {
                 // loader rejects the tensor itself with a clearer message.
                 continue;
             }
-            if t.dtype.is_block() && !cols.is_multiple_of(32) {
+            let block = t.dtype.block_values() as u128;
+            if !cols.is_multiple_of(block) {
                 return Err(format!(
-                    "tensor `{}` has {cols} columns, which {} cannot address (needs a multiple of 32)",
+                    "tensor `{}` has {cols} columns, which {} cannot address (needs a multiple of {block})",
                     t.name,
                     t.dtype.name()
                 ));

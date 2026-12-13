@@ -5,6 +5,8 @@
 const std = @import("std");
 
 pub const BLOCK: usize = 32;
+/// Activation vectors one pass of a batched kernel serves.
+pub const RHS: usize = 16;
 
 pub const BlockQ4_0 = extern struct {
     d: f16,

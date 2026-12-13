@@ -106,6 +106,9 @@ pub enum Weight {
     Q8_0(Vec<u8>),
     Q2_0(Vec<u8>),
     Q3_0(Vec<u8>),
+    /// A K-quant or IQ block format (`dtype` says which). Q2_K..Q6_K run in the Zig
+    /// kernels; the IQ quants and Q8_K are decoded and multiplied in Rust.
+    K(DType, Vec<u8>),
     /// A base stream plus the residual stream that refines it.
     Quf { scheme: Quf, base: Box<Weight>, res: Box<Weight> },
 }
@@ -119,6 +122,7 @@ impl Weight {
             Weight::Q8_0(_) => DType::Q8_0,
             Weight::Q2_0(_) => DType::Q2_0,
             Weight::Q3_0(_) => DType::Q3_0,
+            Weight::K(d, _) => *d,
             // A pair has no single dtype; the base stream is what a reader that
             // ignores the residual would see.
             Weight::Quf { base, .. } => base.dtype(),
@@ -138,7 +142,7 @@ impl Weight {
     pub fn bytes(&self) -> usize {
         match self {
             Weight::F32(v) => v.len() * 4,
-            Weight::F16(v) | Weight::Q4_0(v) | Weight::Q8_0(v) | Weight::Q2_0(v) | Weight::Q3_0(v) => v.len(),
+            Weight::F16(v) | Weight::Q4_0(v) | Weight::Q8_0(v) | Weight::Q2_0(v) | Weight::Q3_0(v) | Weight::K(_, v) => v.len(),
             Weight::Quf { base, res, .. } => base.bytes() + res.bytes(),
         }
     }
@@ -146,7 +150,7 @@ impl Weight {
     /// The raw quantized bytes of a single-stage format.
     pub fn raw(&self) -> Option<&[u8]> {
         match self {
-            Weight::Q4_0(v) | Weight::Q8_0(v) | Weight::Q2_0(v) | Weight::Q3_0(v) | Weight::F16(v) => Some(v),
+            Weight::Q4_0(v) | Weight::Q8_0(v) | Weight::Q2_0(v) | Weight::Q3_0(v) | Weight::F16(v) | Weight::K(_, v) => Some(v),
             _ => None,
         }
     }
@@ -164,7 +168,7 @@ impl Tensor {
         if !info.dtype.supported() {
             return Err(format!(
                 "tensor `{}` uses {} which this build does not decode yet \
-                 (supported: f32, f16, q2_0, q3_0, q4_0, q8_0, and QUF pairs)",
+                 (supported: f32, f16, q2_0, q3_0, q4_0, q8_0, q2_k..q8_k, iq1_s..iq4_xs, and QUF pairs)",
                 info.name,
                 info.dtype.name()
             ));
@@ -187,6 +191,7 @@ impl Tensor {
             DType::Q8_0 => Weight::Q8_0(raw.to_vec()),
             DType::Q2_0 => Weight::Q2_0(raw.to_vec()),
             DType::Q3_0 => Weight::Q3_0(raw.to_vec()),
+            d if d.is_k() || d.decoded_in_rust() => Weight::K(d, raw.to_vec()),
             _ => unreachable!(),
         };
         Ok(Tensor { name: info.name.clone(), rows, cols, w })
@@ -239,6 +244,15 @@ impl Tensor {
                     &mut out[..cols],
                 );
             }
+            Weight::K(d, v) => {
+                let row_bytes = d.row_bytes(cols);
+                let raw = &v[row * row_bytes..row * row_bytes + row_bytes];
+                if d.is_k() {
+                    crate::backend::cpu::dequant_k(raw, &mut out[..cols], *d);
+                } else {
+                    crate::kquant::dequant_row(*d, raw, &mut out[..cols]);
+                }
+            }
             Weight::Quf { scheme, base, res } => {
                 let (Some(b), Some(r)) = (base.raw(), res.raw()) else {
                     panic!("QUF stream `{}` is not a single-stage format", self.name)
@@ -264,16 +278,11 @@ pub fn f16_to_f32(h: u16) -> f32 {
         if frac == 0 {
             sign << 31
         } else {
-            // subnormal: normalize
-            let mut e = -1i32;
-            let mut f = frac;
-            while f & 0x400 == 0 {
-                f <<= 1;
-                e -= 1;
-            }
-            let f = f & 0x3ff;
-            let e = (127 - 15 + e + 1) as u32;
-            (sign << 31) | (e << 23) | (f << 13)
+            // Subnormal: the value is frac * 2^-24, which f32 holds exactly. The old
+            // hand normalization came out one binade low, halving every subnormal
+            // f16 (tiny scales, which the IQ and K decoders read).
+            let mag = frac as f32 * (1.0 / 16_777_216.0);
+            return if sign != 0 { -mag } else { mag };
         }
     } else if exp == 0x1f {
         (sign << 31) | (0xff << 23) | (frac << 13)
