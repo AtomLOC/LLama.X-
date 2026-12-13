@@ -401,6 +401,7 @@ fn cmd_run(args: &[String]) -> i32 {
         "--reasoner-tokens",
         "--reasoner-template",
         "--output-template",
+        "--draft",
     ];
     let Some(path) = positional(args, &with_value).into_iter().next() else {
         eprintln!("usage: llz run <model.gguf> -p \"prompt\"");
@@ -484,14 +485,53 @@ fn cmd_run(args: &[String]) -> i32 {
     let mut text = String::new();
     let tok = runner.model.tok.clone();
     let t = Instant::now();
-    let (ids, stats) = runner.generate(&prompt_ids, &params, |id| {
+    let on_tok = |id: u32, text: &mut String| {
         let piece = tok.decode(&[id], false);
         text.push_str(&piece);
         if stream {
             print!("{piece}");
             let _ = std::io::stdout().flush();
         }
-    });
+    };
+    let (ids, stats) = if let Some(dp) = flag(args, "--draft") {
+        if params.temp > 0.0 {
+            eprintln!("error: --draft is exact only for greedy decoding; add --temp 0");
+            return 2;
+        }
+        // `--draft lookup` guesses from the context itself; any other value is a
+        // GGUF path for a small model that shares the target's tokenizer.
+        let mut drunner = if dp == "lookup" {
+            None
+        } else {
+            let dmodel = match Model::load(dp, threads) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("error: draft model: {e}");
+                    return 1;
+                }
+            };
+            if dmodel.cfg.vocab != runner.model.cfg.vocab {
+                eprintln!(
+                    "error: draft vocabulary ({}) differs from the target's ({}); they must share a tokenizer",
+                    dmodel.cfg.vocab, runner.model.cfg.vocab
+                );
+                return 1;
+            }
+            Some(Runner::new(dmodel, n_ctx))
+        };
+        eprintln!("llz: draft {dp}");
+        let mut ds = (0usize, 0usize);
+        let r = runner.generate_spec(drunner.as_mut(), &prompt_ids, &params, &mut ds, |id| on_tok(id, &mut text));
+        eprintln!(
+            "llz: speculative: {} pair passes, {} guesses accepted ({:.0}%)",
+            ds.0,
+            ds.1,
+            100.0 * ds.1 as f64 / ds.0.max(1) as f64
+        );
+        r
+    } else {
+        runner.generate(&prompt_ids, &params, |id| on_tok(id, &mut text))
+    };
     let wall = t.elapsed().as_secs_f64();
     if stream {
         println!();

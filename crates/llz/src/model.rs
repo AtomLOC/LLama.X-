@@ -563,6 +563,9 @@ pub struct Runner {
     /// are proven to produce identical logits.
     pair_prefill: bool,
     pub s: Scratch,
+    /// Logits of the *first* token of a pair, filled by `forward_pair_both`.
+    /// Speculative verification needs the distribution at both positions.
+    pub logits_a: Vec<f32>,
     kv_stride: usize,
     /// f32 KV caches store `[head][position][head_dim]`, so one head's whole
     /// K and V history is a contiguous stream and `attnHead` reads it with a
@@ -728,6 +731,7 @@ impl Runner {
             kvq_k: if model_quant { vec![KvIquf::new(n_ctx, kv_stride, keep_k); n_layer] } else { Vec::new() },
             kvq_v: if model_quant { vec![KvIquf::new(n_ctx, kv_stride, keep_v); n_layer] } else { Vec::new() },
             s,
+            logits_a: Vec::new(),
             kv_stride,
             kv_head_major: std::env::var("LLZ_KV_POSMAJOR").as_deref() != Ok("1"),
             rope_cos,
@@ -859,6 +863,17 @@ impl Runner {
     /// per-token (token B sees token A's K/V, written before it runs) and only the
     /// last position computes logits when asked.
     pub fn forward_pair(&mut self, ta: u32, tb: u32, want_logits: bool) {
+        self.forward_pair_impl(ta, tb, want_logits, false);
+    }
+
+    /// Like `forward_pair`, but leaves the logits of *both* positions behind:
+    /// `logits_a` for `ta`, `s.logits` for `tb`. The output projection is read
+    /// once for the two (it is the biggest single matrix in a small model).
+    pub fn forward_pair_both(&mut self, ta: u32, tb: u32) {
+        self.forward_pair_impl(ta, tb, true, true);
+    }
+
+    fn forward_pair_impl(&mut self, ta: u32, tb: u32, want_logits: bool, both: bool) {
         assert!(!self.kv_iquf, "paired prefill needs a dense f32 KV cache");
         let cfg = &self.model.cfg;
         let n_embd = cfg.n_embd;
@@ -1068,7 +1083,22 @@ impl Runner {
                 } else {
                     get("token_embd.weight")
                 };
-                cpu.gemv(out, &xnb, &mut s.logits, &mut q8b);
+                if both {
+                    cpu.rmsnorm(&s.x, &norm.row_f32(0), &mut s.xn, eps);
+                    self.logits_a.resize(s.logits.len(), 0.0);
+                    if cpu.is_quantized(out) {
+                        cpu.quantize_act(&s.xn, &mut s.q8);
+                        cpu.quantize_act(&xnb, &mut q8b);
+                        let mut outs_a: [&mut [f32]; 1] = [&mut self.logits_a];
+                        let mut outs_b: [&mut [f32]; 1] = [&mut s.logits];
+                        cpu.gemv_multi_pair_prepared(&[out], &s.q8, &q8b, &mut outs_a, &mut outs_b);
+                    } else {
+                        cpu.gemv(out, &s.xn, &mut self.logits_a, &mut s.q8);
+                        cpu.gemv(out, &xnb, &mut s.logits, &mut q8b);
+                    }
+                } else {
+                    cpu.gemv(out, &xnb, &mut s.logits, &mut q8b);
+                }
             }
             // The pair leaves the last token's hidden state in `xb`; keep it where
             // the single-token path expects the current position to live.
@@ -1319,10 +1349,153 @@ impl Runner {
         (out, stats)
     }
 
+    /// Greedy generation where a cheap guess is verified in one pair pass.
+    ///
+    /// Each round a drafter proposes one token `d` after the current token `cur`:
+    /// either a small draft model (`draft = Some`) or, with `draft = None`, a
+    /// prompt-lookup guess (the token that followed the last earlier occurrence
+    /// of the current suffix). This model then runs `[cur, d]` as ONE pair pass
+    /// over its weights (`forward_pair_both`) and reads the distribution at both
+    /// positions. If its own choice after `cur` is `d`, both `d` and the token
+    /// after it come out of that single pass; if not, it keeps its own choice and
+    /// drops `d`'s K/V row. With no guess available it takes an ordinary step.
+    ///
+    /// The output is exactly what `generate` produces for the same sampler
+    /// settings at temperature 0, token for token (the pair path is bit-identical
+    /// to two single steps), so this changes speed and nothing else.
+    /// `spec` receives `(rounds, accepted)`; a round is a pair pass.
+    pub fn generate_spec(
+        &mut self,
+        mut draft: Option<&mut Runner>,
+        prompt: &[u32],
+        params: &GenParams,
+        spec: &mut (usize, usize),
+        mut on_token: impl FnMut(u32),
+    ) -> (Vec<u32>, Stats) {
+        assert!(params.temp <= 0.0, "speculative decoding is exact only for greedy sampling (--temp 0)");
+        assert!(!self.kv_iquf, "speculative decoding needs a dense f32 KV cache");
+        if let Some(d) = draft.as_deref() {
+            assert!(!d.kv_iquf, "speculative decoding needs a dense f32 KV cache");
+            assert_eq!(self.model.cfg.vocab, d.model.cfg.vocab, "draft and target must share a vocabulary");
+        }
+        let mut stats = Stats::default();
+        let mut sampler = crate::sampler::Sampler::new(
+            params.temp,
+            params.top_k,
+            params.top_p,
+            params.repeat_penalty,
+            params.seed,
+        );
+        self.reset();
+        if let Some(d) = draft.as_deref_mut() {
+            d.reset();
+        }
+        let t0 = Instant::now();
+        if prompt.is_empty() {
+            return (Vec::new(), stats);
+        }
+        let mut i = 0usize;
+        while i + 1 < prompt.len() {
+            let last = i + 2 == prompt.len();
+            self.forward_pair(prompt[i], prompt[i + 1], last);
+            if let Some(d) = draft.as_deref_mut() {
+                d.forward_pair(prompt[i], prompt[i + 1], false);
+            }
+            i += 2;
+        }
+        while i < prompt.len() {
+            self.forward(prompt[i], i + 1 == prompt.len());
+            if let Some(d) = draft.as_deref_mut() {
+                d.forward(prompt[i], false);
+            }
+            i += 1;
+        }
+        stats.prefill_tokens = prompt.len();
+        stats.prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut out: Vec<u32> = Vec::new();
+        let mut recent = prompt.to_vec();
+        let start = Instant::now();
+        let mut cur = sampler.sample(&mut self.s.logits, &recent);
+        let max = params.max_tokens;
+        loop {
+            if self.model.tok.is_eog(cur) || out.len() >= max {
+                break;
+            }
+            out.push(cur);
+            on_token(cur);
+            recent.push(cur);
+            if out.len() >= max || self.pos + 2 >= self.n_ctx {
+                break;
+            }
+            let guess = match draft.as_deref_mut() {
+                Some(d) => {
+                    if d.pos + 2 >= d.n_ctx {
+                        break;
+                    }
+                    d.forward(cur, true);
+                    Some(sampler.sample(&mut d.s.logits, &recent))
+                }
+                None => prompt_lookup(&recent),
+            };
+            let Some(g) = guess else {
+                self.forward(cur, true);
+                cur = sampler.sample(&mut self.s.logits, &recent);
+                continue;
+            };
+            self.forward_pair_both(cur, g);
+            spec.0 += 1;
+            let a = sampler.sample(&mut self.logits_a, &recent);
+            if a == g {
+                if self.model.tok.is_eog(g) {
+                    break;
+                }
+                spec.1 += 1;
+                out.push(g);
+                on_token(g);
+                recent.push(g);
+                if out.len() >= max {
+                    break;
+                }
+                cur = sampler.sample(&mut self.s.logits, &recent);
+                if let Some(d) = draft.as_deref_mut() {
+                    d.forward(g, false);
+                }
+            } else {
+                // The guess was wrong: keep this model's own token and forget the
+                // K/V row the pair wrote for `g` (it is overwritten next round).
+                self.pos -= 1;
+                cur = a;
+            }
+        }
+        stats.decode_tokens = out.len();
+        stats.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+        (out, stats)
+    }
+
     /// Mean logit magnitude of the last forward pass, used by the tests.
     // Debug/diagnostic helper kept for logit sanity checks.
     #[allow(dead_code)]
     pub fn logit_checksum(&self) -> f64 {
         self.s.logits.iter().map(|v| *v as f64).sum::<f64>() / self.s.logits.len().max(1) as f64
     }
+}
+
+/// Prompt-lookup guess: the token that followed the most recent earlier
+/// occurrence of the current suffix (3 tokens, then 2). Free to compute, and
+/// right often enough on quoted, structured or repetitive text to be worth a
+/// verification pass; on novel prose it usually finds nothing and costs nothing.
+fn prompt_lookup(hist: &[u32]) -> Option<u32> {
+    for n in [3usize, 2] {
+        if hist.len() <= n {
+            continue;
+        }
+        let suffix = &hist[hist.len() - n..];
+        for start in (0..hist.len() - n).rev() {
+            if &hist[start..start + n] == suffix {
+                return Some(hist[start + n]);
+            }
+        }
+    }
+    None
 }
