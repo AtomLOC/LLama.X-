@@ -309,6 +309,7 @@ impl Task {
                 self.y2,
                 self.aux as u32,
             ),
+            13 => crate::kquant::gemv(DType::from_u32(self.aux as u32), self.w, self.x, self.y, self.rows, self.k),
             10 => ffi::llz_gemv_q4_0_pair(
                 self.w as *const u8,
                 self.x as *const u8,
@@ -547,6 +548,8 @@ enum KKind {
     Q3_0,
     F32,
     F16,
+    /// A K-quant or IQ block format. Q2_K..Q6_K run in the Zig kernel (id 7); the
+    /// IQ quants and Q8_K run in `kquant` (id 13). The GGML type id is `aux`.
     K(DType),
 }
 
@@ -559,7 +562,8 @@ impl KKind {
             KKind::F16 => 3,
             KKind::Q2_0 => 4,
             KKind::Q3_0 => 5,
-            KKind::K(_) => 7,
+            KKind::K(d) if d.is_k() => 7,
+            KKind::K(_) => 13,
         }
     }
 
@@ -571,7 +575,7 @@ impl KKind {
             DType::Q3_0 => Some(KKind::Q3_0),
             DType::F32 => Some(KKind::F32),
             DType::F16 => Some(KKind::F16),
-            d if d.is_k() => Some(KKind::K(d)),
+            d if d.is_k() || d.decoded_in_rust() => Some(KKind::K(d)),
             _ => None,
         }
     }
@@ -822,7 +826,7 @@ impl Cpu {
                 let id = match &w.w {
                     Weight::Q4_0(_) => DType::Q4_0,
                     Weight::Q8_0(_) => DType::Q8_0,
-                    Weight::K(d, _) => *d,
+                    Weight::K(d, _) if d.is_k() => *d,
                     _ => return None,
                 };
                 Some((id.id() as u8, w.w.raw().expect("raw blocks")))
