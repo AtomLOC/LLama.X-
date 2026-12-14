@@ -3,6 +3,7 @@
 use crate::gguf::{Gguf, Value};
 use crate::json::Json;
 use crate::tensor::{f16_to_f32, f32_to_f16};
+use crate::{expand_template, plan_stages, positional, stage_values, ANSWER_TPL, LOOP_TPL, OUTPUT_TPL, REASONER_TPL};
 
 #[test]
 fn json_roundtrip() {
@@ -821,5 +822,149 @@ fn unpack_writes_each_tensor_raw_and_decoded() {
     assert_eq!(std::fs::read(decoded.join("w.f32.f32")).unwrap(), f32_bytes);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------ run chaining
+
+fn argv(s: &[&str]) -> Vec<String> {
+    s.iter().map(|x| x.to_string()).collect()
+}
+
+#[test]
+fn template_expansion_is_single_pass_and_never_rescans_a_value() {
+    // The bug chained `String::replace` calls had: `.replace("{prompt}", p)`
+    // before `{reasoning}` rewrote the request wherever the model quoted it.
+    let reasoning = "The user asks: The capital of France is. So answer Paris.";
+    let out = expand_template("Q:{prompt}\nR:{reasoning}\nA:", &[
+        ("prompt", "The capital of France is"),
+        ("reasoning", reasoning),
+    ])
+    .unwrap();
+    assert_eq!(out, "Q:The capital of France is\nR:The user asks: The capital of France is. So answer Paris.\nA:");
+    // A quiet template with no {prompt} must still deliver the quoted text whole.
+    let out = expand_template("R:{reasoning}", &[("prompt", "P"), ("reasoning", reasoning)]).unwrap();
+    assert_eq!(out, format!("R:{reasoning}"));
+
+    // A value that itself looks like a placeholder is never expanded again.
+    let out = expand_template("{reasoning}", &[("reasoning", "{prompt}")]).unwrap();
+    assert_eq!(out, "{prompt}");
+}
+
+#[test]
+fn template_expansion_reports_mistakes_instead_of_passing_them_to_a_model() {
+    assert!(expand_template("{answer}", &[("prompt", "p")]).unwrap_err().contains("unknown placeholder `{answer}`"));
+    assert!(expand_template("a { b", &[]).unwrap_err().contains("unclosed"));
+    assert!(expand_template("a } b", &[]).unwrap_err().contains("unmatched"));
+    // Braces a template really needs survive.
+    assert_eq!(expand_template("{{prompt}}", &[("prompt", "p")]).unwrap(), "{prompt}");
+    assert_eq!(expand_template("JSON {{\"k\": 1}} ok", &[]).unwrap(), "JSON {\"k\": 1} ok");
+}
+
+#[test]
+fn a_chain_puts_the_thought_ahead_of_the_answer_in_order() {
+    let args = argv(&["m.gguf", "-p", "q", "-n", "16", "--temp", "0", "--chain", "{chain}", "--output-template", "Answer: {reasoning}"]);
+    let stages = plan_stages(&args, "m.gguf").unwrap();
+    let tpls: Vec<&str> = stages.iter().map(|s| s.template).collect();
+    assert_eq!(tpls, vec![REASONER_TPL, LOOP_TPL, "Answer: {reasoning}"]);
+    // Reason passes take --reasoner-tokens; the answer takes -n.
+    assert_eq!(stages[0].max_tokens, 16);
+    assert_eq!(stages[1].max_tokens, 16);
+    assert_eq!(stages[2].max_tokens, 16);
+}
+
+#[test]
+fn chain_specs_carry_their_own_model_and_token_budget() {
+    let args = argv(&[
+        "m.gguf", "-p", "q", "--chain", "big.gguf,Briefly: {reasoning},9",
+        "--chain", "The answer is 1, then 2",
+        "--chain", "Reason,{transcript}",
+        "--chain", "{chain},200",
+    ]);
+    let stages = plan_stages(&args, "m.gguf").unwrap();
+    assert_eq!(stages[1].model, "big.gguf");
+    assert_eq!(stages[1].template, "Briefly: {reasoning}");
+    assert_eq!(stages[1].max_tokens, 9);
+    // Only a model file name splits off a model. A comma inside a template is
+    // text, even when the text before it is a single word.
+    assert_eq!(stages[2].model, "m.gguf");
+    assert_eq!(stages[2].template, "The answer is 1, then 2");
+    assert_eq!(stages[3].model, "m.gguf");
+    assert_eq!(stages[3].template, "Reason,{transcript}");
+    // {chain} is the built-in continuation prompt, and its budget can follow it.
+    assert_eq!(stages[4].template, LOOP_TPL);
+    assert_eq!(stages[4].max_tokens, 200);
+}
+
+#[test]
+fn chain_placeholder_is_only_valid_as_the_whole_chain_value() {
+    // Inside a template {chain} would send the continuation prompt's raw text,
+    // with its own {prompt} and {reasoning} unexpanded, so it is an error.
+    let args = argv(&["m.gguf", "-p", "q", "--output-template", "Answer: {chain}"]);
+    let err = plan_stages(&args, "m.gguf").unwrap_err();
+    assert!(err.contains("unknown placeholder `{chain}`"), "got: {err}");
+}
+
+#[test]
+fn a_chain_template_must_not_be_empty() {
+    let args = argv(&["m.gguf", "-p", "q", "--chain", "big.gguf,"]);
+    assert!(plan_stages(&args, "m.gguf").unwrap_err().contains("empty template"));
+}
+
+#[test]
+fn the_default_answer_reads_the_whole_transcript_after_a_chain() {
+    let args = argv(&["m.gguf", "-p", "q", "--chain", "{chain}"]);
+    let stages = plan_stages(&args, "m.gguf").unwrap();
+    assert_eq!(stages.len(), 3);
+    assert_eq!(stages.last().unwrap().template, ANSWER_TPL);
+    // One reasoning stage keeps the answer prompt dual mode always used.
+    let args = argv(&["m.gguf", "-p", "q", "--reasoner", "r.gguf"]);
+    let stages = plan_stages(&args, "m.gguf").unwrap();
+    assert_eq!(stages.len(), 2);
+    assert_eq!(stages[0].model, "r.gguf");
+    assert_eq!(stages[1].template, OUTPUT_TPL);
+    assert_eq!(stages[1].model, "m.gguf");
+}
+
+#[test]
+fn a_template_that_needs_a_missing_stage_is_refused() {
+    // Stage 1 has nothing before it to summarise. Giving a reasoner template
+    // creates that stage even without --reasoner, so the mistake is caught
+    // before a model loads rather than the template being ignored.
+    let args = argv(&["m.gguf", "-p", "q", "--reasoner-template", "recap {reasoning}"]);
+    let err = plan_stages(&args, "m.gguf").unwrap_err();
+    assert!(err.contains("{reasoning}"), "got: {err}");
+    // The same refusal with --reasoner spelled out.
+    let args = argv(&["m.gguf", "-p", "q", "--reasoner", "m.gguf", "--reasoner-template", "recap {reasoning}"]);
+    assert!(plan_stages(&args, "m.gguf").unwrap_err().contains("{reasoning}"));
+    // A template that only uses what exists is fine.
+    let args = argv(&["m.gguf", "-p", "q", "--reasoner-template", "Think: {prompt}"]);
+    let stages = plan_stages(&args, "m.gguf").unwrap();
+    assert_eq!(stages[0].template, "Think: {prompt}");
+    assert_eq!(stages.len(), 2);
+}
+
+#[test]
+fn the_reasoning_markers_are_available_so_a_thinking_model_can_close_each_stage() {
+    let args = argv(&["m.gguf", "-p", "q", "--reasoner-template", "{thinking}{prompt}", "--output-template", "{no_thinking}{reasoning}"]);
+    let stages = plan_stages(&args, "m.gguf").unwrap();
+    assert_eq!(stages[0].template, "{thinking}{prompt}");
+    assert_eq!(stages[1].template, "{no_thinking}{reasoning}");
+    let filled = expand_template(stages[1].template, &stage_values("q", Some(("thought", "x")))).unwrap();
+    assert_eq!(filled, "<|im_start|>response\nthought");
+}
+
+#[test]
+fn run_finds_its_model_without_a_positional_argument() {
+    // The documented dual invocation used to exit 2: --reasoner's value was
+    // returned as the positional and then re-parsed as a path. Both flag
+    // values are skipped, so the request produces no leftover argument.
+    let with_value = ["-p", "--prompt", "--reasoner", "--output-model", "--chain"];
+    // cmd_run sees the arguments after `run`, so the subcommand word is absent.
+    let args = argv(&["--reasoner", "a.gguf", "--output-model", "b.gguf", "-p", "q"]);
+    assert!(positional(&args, &with_value).is_empty(), "no path should be left over");
+    // The bare positional form still supplies the model, and a stray word is
+    // a mistake rather than a silently ignored second model.
+    assert_eq!(positional(&argv(&["m.gguf", "-p", "q"]), &with_value), vec!["m.gguf"]);
+    assert_eq!(positional(&argv(&["m.gguf", "extra"]), &with_value), vec!["m.gguf", "extra"]);
 }
 

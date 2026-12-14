@@ -39,6 +39,42 @@ No model handy? `python tools/make_tiny_gguf.py models/tiny.gguf --quant q4_0` w
 deterministic, valid LLaMA GGUF in under a second, and the test suite uses the same
 generator.
 
+## Thinking twice: Reason > Reason > Output
+
+Some models are meant to be run several times over their own output - a reasoning
+pass, then another, then the answer. `llz run` does that in one process. Each stage
+is an ordinary generation on a fresh context whose prompt is a template with the
+earlier text filled in:
+
+```bash
+# one reasoning pass, then the answer
+build/llz.exe run models/qwen3-0.6b-q8_0.gguf -p "Explain the Monty Hall problem" -n 256
+
+# Reason > Reason > Output: each --chain adds a reasoning pass
+build/llz.exe run models/qwen3-0.6b-q8_0.gguf -p "Explain the Monty Hall problem" -n 256 \
+    --chain '{chain}' --output-template 'Answer using the reasoning: {reasoning}'
+
+# a separate reasoner, and a template of your own
+build/llz.exe run models/qwen3-1.7b-q8_0.gguf -p "Design a cache" -n 256 \
+    --reasoner models/qwen3-1.7b-q8_0.gguf \
+    --reasoner-template 'Work through this step by step: {prompt}' \
+    --output-template 'Final answer only: {reasoning}'
+```
+
+`{prompt}` is the request, `{reasoning}` the stage before, `{transcript}` all earlier
+stages; `{thinking}` and `{no_thinking}` expand to `<|im_start|>thinking` and
+`<|im_start|>response` so a stage can close its own thinking block. `{{` and `}}` are
+literal braces. An unknown `{placeholder}` is an error - it is never sent to a model -
+and every template is checked before the first model loads. `--chain` takes a template, or `model.gguf,template` to run that stage on other weights, with an optional `,N` token budget.
+
+Templates are filled in a single pass, so a reasoner that quotes the request or its
+own earlier reasoning gets that text back verbatim; nothing in it is re-substituted.
+Stages stream to stderr and stdout carries the answer, so redirection still works:
+
+```bash
+build/llz.exe run models/m.gguf -p "question" -n 256 --chain '{chain}' > answer.txt
+```
+
 ## Performance
 
 Decode throughput on one AVX2 laptop CPU, 4 threads, short prompts, measured
