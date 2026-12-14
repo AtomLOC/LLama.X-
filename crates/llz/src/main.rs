@@ -52,11 +52,17 @@ RUN OPTIONS:
   -p, --prompt <text>       prompt (default: empty / BOS)
   -n, --tokens <N>          tokens to generate (default 64)
       --temp <F>            temperature, 0 = greedy (default 0.8)
-      --reasoner <model>    stage-1 reasoner model (dual-model mode)
-      --output-model <m>    stage-2 output model (dual-model mode)
-      --reasoner-tokens <N> tokens for reasoner stage (default: -n)
-      --reasoner-template   prompt template with {prompt}
-      --output-template     prompt template with {prompt},{reasoning}
+      --reasoner <model>    stage-1 model, in place of the positional one
+      --output-model <m>    final-stage model; omit it to reuse stage 1's
+      --reasoner-tokens <N> tokens for each reasoning stage (default: -n)
+      --reasoner-template   prompt for the first reasoning stage
+      --output-template     prompt for the final stage; repeat it to refine
+                            the answer over several passes
+      --chain <spec>        add a reasoning stage, in order. <spec> is
+                              <template>  or  <model.gguf>,<template>[,<N>]
+                            with <N> that stage's token budget. {chain} alone
+                            is the built-in continue-the-thought prompt, so
+                            --chain '{chain}' adds one more pass
       --top-k <N>           top-k cutoff (default 40)
       --top-p <F>           nucleus cutoff (default 0.95)
       --repeat-penalty <F>  repetition penalty (default 1.1)
@@ -72,6 +78,25 @@ RUN OPTIONS:
       --kv-keep-k <err>     that threshold for K rows only (default 0.09)
       --kv-keep-v <err>     that threshold for V rows only (default 0.12)
       --no-stream           print only the final text
+
+CHAINING (Reason > Reason > Output, and longer)
+  Passing any of --reasoner, --output-model, --reasoner-template,
+  --output-template or --chain makes `llz run` generate stage by stage. The
+  first stage reasons over the request, each --chain adds a reasoning stage,
+  and the answer is the last stage: one pass per --output-template, or one
+  default pass. Every stage is a fresh generation whose prompt is its template
+  filled in, so a model may quote {prompt} or {reasoning} verbatim. Write {{
+  and }} for literal braces; an unknown {placeholder} is an error, not text
+  sent to a model. Placeholders:
+    {prompt}      the -p text        {thinking}     <|im_start|>thinking
+    {reasoning}   the stage before   {no_thinking}  <|im_start|>response
+    {transcript}  every stage before
+  {reasoning} and {transcript} need an earlier stage. Reasoning stages print to
+  stderr as they run; the answer streams to stdout, which carries nothing else.
+  With --no-stream, only the answer is printed, at the end.
+  Examples:
+    llz run m.gguf -p 'question' -n 256 --chain '{chain}'
+    llz run m.gguf -p 'question' -n 256 --output-model big.gguf
 ";
 
 fn main() {
@@ -154,6 +179,68 @@ fn positional(args: &[String], skip_with_value: &[&str]) -> Vec<String> {
         i += 1;
     }
     out
+}
+
+// ------------------------------------------------------------ run templates
+
+/// Fill a run template in one pass, so a value is never rescanned for other
+/// placeholders.
+///
+/// Doing this as chained `String::replace` calls is a bug waiting to happen:
+/// `.replace("{prompt}", p).replace("{reasoning}", r)` substitutes the request
+/// into `r` wherever the model quoted it, and the order of the stages then
+/// decides what text actually reaches the next model. Here a filled-in value
+/// is copied to the output and never looked at again, so a reasoner may echo
+/// the request, its own earlier reasoning stage, or a literal `{prompt}`
+/// without any of it being rewritten.
+///
+/// `{{` and `}}` emit a literal brace. An unknown `{name}` is reported rather
+/// than passed through, because a model that receives the literal text
+/// `{answer}` is a wrong prompt, not a formatting detail.
+fn expand_template(tpl: &str, values: &[(&str, &str)]) -> Result<String, String> {
+    let mut out = String::with_capacity(tpl.len());
+    let mut rest = tpl;
+    while let Some(at) = rest.find(['{', '}']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix("{{") {
+            out.push('{');
+            rest = after;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("}}") {
+            out.push('}');
+            rest = after;
+            continue;
+        }
+        if rest.starts_with('}') {
+            return Err(format!("unmatched `}}` in template `{tpl}` (write `}}}}` for a literal brace)"));
+        }
+        let Some(close) = rest.find('}') else {
+            return Err(format!("unclosed `{{` in template `{tpl}` (write `{{{{` for a literal brace)"));
+        };
+        let name = &rest[1..close];
+        let Some((_, v)) = values.iter().find(|(k, _)| *k == name) else {
+            let known: Vec<&str> = values.iter().map(|(k, _)| *k).collect();
+            return Err(format!(
+                "unknown placeholder `{{{name}}}` in template `{tpl}` (known: {})",
+                known.join(", ")
+            ));
+        };
+        out.push_str(v);
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// One stage of a run: which weights, which prompt template, and how many
+/// tokens it may generate. Where its output is shown is decided when it runs.
+#[derive(Debug)]
+struct Stage<'a> {
+    model: &'a str,
+    template: &'a str,
+    max_tokens: usize,
 }
 
 // ---------------------------------------------------------------- devices
@@ -409,20 +496,40 @@ fn cmd_run(args: &[String]) -> i32 {
         "--reasoner-tokens",
         "--reasoner-template",
         "--output-template",
+        "--chain",
         "--draft",
     ];
-    let Some(path) = positional(args, &with_value).into_iter().next() else {
+    let rest = positional(args, &with_value);
+    let reasoner_path = flag(args, "--reasoner").map(|s| s.to_string());
+    let output_path = flag(args, "--output-model").map(|s| s.to_string());
+    // The model is the single positional word, or comes from --reasoner /
+    // --output-model. Anything past that is a mistake, most often a prompt
+    // that lost its quotes and became extra "models".
+    if rest.len() > 1 {
+        eprintln!(
+            "error: unused argument(s) `{}`; quote a prompt that contains spaces",
+            rest[1..].join(" ")
+        );
+        return 2;
+    }
+    let positional_path = rest.into_iter().next();
+    let Some(path) = positional_path.clone().or_else(|| reasoner_path.clone()).or_else(|| output_path.clone()) else {
         eprintln!("usage: llz run <model.gguf> -p \"prompt\"");
         eprintln!("       llz run --reasoner <A.gguf> --output-model <B.gguf> -p \"prompt\"");
+        eprintln!("       llz run <model.gguf> -p \"prompt\" --chain <template>");
         return 2;
     };
 
-    let reasoner_path = flag(args, "--reasoner").map(|s| s.to_string());
-    let output_path = flag(args, "--output-model").map(|s| s.to_string());
-    if reasoner_path.is_some() || output_path.is_some() {
-        let reasoner = reasoner_path.unwrap_or_else(|| path.clone());
-        let output = output_path.unwrap_or_else(|| path.clone());
-        return cmd_run_dual(args, &reasoner, &output);
+    // Any staging flag means the chain path, which is also where a template is
+    // checked: a template passed to the single-pass path would be dropped
+    // silently, while this path checks each template before a model loads.
+    let staged = reasoner_path.is_some()
+        || output_path.is_some()
+        || has(args, "--chain")
+        || flag(args, "--reasoner-template").is_some()
+        || flag(args, "--output-template").is_some();
+    if staged {
+        return cmd_run_chain(args, &path);
     }
 
     let mut plan = backend::Plan::fallback(0, "cpu");
@@ -564,73 +671,230 @@ fn cmd_run(args: &[String]) -> i32 {
     0
 }
 
-fn cmd_run_dual(args: &[String], reasoner_path: &str, output_path: &str) -> i32 {
+/// Where a stage's tokens go as they are produced.
+#[derive(Clone, Copy)]
+enum Echo {
+    /// Nothing until the run ends (`--no-stream`).
+    Quiet,
+    /// Stderr, so a reasoning stage shows its progress.
+    Stderr,
+    /// Stdout, so the answer can be redirected.
+    Stdout,
+}
+
+/// One more stage, from a `--chain` value: `[model,]template[,tokens]`.
+///
+/// The model is taken only when the text before the first comma names a model
+/// file (`.gguf` or `.quf`), and the token budget only when the text after the
+/// last comma is a number. Any other comma is part of the template, so a prompt
+/// may contain commas. `{chain}` on its own is the built-in continuation prompt.
+fn parse_chain<'a>(args: &'a [String], default_model: &'a str, default_tokens: usize) -> Result<Vec<Stage<'a>>, String> {
+    let mut stages = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        if a != "--chain" {
+            continue;
+        }
+        let spec = args.get(i + 1).ok_or("--chain needs a template")?;
+        let mut model = default_model;
+        let mut tokens = default_tokens;
+        let mut tpl: &str = spec;
+        if let Some(cut) = tpl.find(',') {
+            if is_model_path(&tpl[..cut]) {
+                model = &tpl[..cut];
+                tpl = &tpl[cut + 1..];
+            }
+        }
+        if let Some(cut) = tpl.rfind(',') {
+            if let Ok(n) = tpl[cut + 1..].trim().parse::<usize>() {
+                tokens = n;
+                tpl = &tpl[..cut];
+            }
+        }
+        if tpl == "{chain}" {
+            tpl = LOOP_TPL;
+        }
+        if tpl.trim().is_empty() {
+            return Err(format!("--chain `{spec}` has an empty template"));
+        }
+        stages.push(Stage { model, template: tpl, max_tokens: tokens });
+    }
+    Ok(stages)
+}
+
+/// Whether `s` names a model file. That is what tells `model,template` apart
+/// from a template that happens to contain a comma.
+fn is_model_path(s: &str) -> bool {
+    std::path::Path::new(s)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("quf"))
+}
+
+/// The first reasoning stage when the caller gives no template.
+const REASONER_TPL: &str = "Reason through the request step by step.\n\nRequest:\n{prompt}\n\nReasoning:\n";
+
+/// The answer after a single reasoning stage. It is the prompt dual mode has
+/// always used, so `--reasoner` with `--output-model` behaves as it did.
+const OUTPUT_TPL: &str =
+    "Use the reasoning to produce the final answer.\n\nRequest:\n{prompt}\n\nReasoning:\n{reasoning}\n\nAnswer:\n";
+
+/// A reasoning stage after the first. It is handed the stage before and asked to
+/// continue that thought, which is what Reason > Reason means.
+const LOOP_TPL: &str =
+    "Request:\n{prompt}\n\nEarlier reasoning:\n{reasoning}\n\nContinue the reasoning.\n\nMore reasoning:\n";
+
+/// The answer after a chain. It is given every stage, not only the last one.
+const ANSWER_TPL: &str = "Request:\n{prompt}\n\nReasoning so far:\n{transcript}\n\nFinal answer:\n";
+
+/// Turn openers for a model that closes a thinking block per stage. They are
+/// only placeholders: llz never parses them, because a stage boundary is a token
+/// budget, not a delimiter.
+const THINKING_OPEN: &str = "<|im_start|>thinking\n";
+const THINKING_NO: &str = "<|im_start|>response\n";
+
+/// The values a template may use. `earlier` holds the previous stage's text and
+/// the transcript of every stage before this one; the first stage has neither,
+/// so `{reasoning}` and `{transcript}` are unknown to it.
+fn stage_values<'a>(prompt: &'a str, earlier: Option<(&'a str, &'a str)>) -> Vec<(&'static str, &'a str)> {
+    let mut values = vec![("prompt", prompt), ("thinking", THINKING_OPEN), ("no_thinking", THINKING_NO)];
+    if let Some((reasoning, transcript)) = earlier {
+        values.push(("reasoning", reasoning));
+        values.push(("transcript", transcript));
+    }
+    values
+}
+
+/// The stages of one `llz run`, in order, with every template checked.
+///
+/// The first stage reasons over `{prompt}`. Each `--chain` adds a reasoning
+/// stage that is also given `{reasoning}` and `{transcript}`. The answer comes
+/// last: one pass per `--output-template`, each refining the one before, or a
+/// single default pass.
+fn plan_stages<'a>(args: &'a [String], path: &'a str) -> Result<Vec<Stage<'a>>, String> {
+    let total = parse_usize(args, "-n", parse_usize(args, "--tokens", 128));
+    let reasoner_tokens = parse_usize(args, "--reasoner-tokens", total);
+    let answer_model = flag(args, "--output-model").unwrap_or(path);
+    let output_tpls: Vec<&'a str> = args
+        .windows(2)
+        .filter(|w| w[0] == "--output-template")
+        .map(|w| w[1].as_str())
+        .collect();
+    let chain = parse_chain(args, path, reasoner_tokens)?;
+    let chained = !chain.is_empty();
+
+    let mut stages = vec![Stage {
+        model: flag(args, "--reasoner").unwrap_or(path),
+        template: flag(args, "--reasoner-template").unwrap_or(REASONER_TPL),
+        max_tokens: reasoner_tokens,
+    }];
+    stages.extend(chain);
+    if output_tpls.is_empty() {
+        // After a chain the answer reads the whole transcript. After a single
+        // reasoning stage it keeps the prompt dual mode has always used.
+        let template = if chained { ANSWER_TPL } else { OUTPUT_TPL };
+        stages.push(Stage { model: answer_model, template, max_tokens: total });
+    } else {
+        stages.extend(output_tpls.into_iter().map(|template| Stage {
+            model: answer_model,
+            template,
+            max_tokens: total,
+        }));
+    }
+
+    // Every template is checked before any model loads, so a mistyped
+    // placeholder costs nothing. The first stage has no earlier stage.
+    for (i, st) in stages.iter().enumerate() {
+        let earlier = if i == 0 { None } else { Some(("", "")) };
+        expand_template(st.template, &stage_values("", earlier))
+            .map_err(|e| format!("stage {} ({}): {e}", i + 1, st.model))?;
+    }
+    Ok(stages)
+}
+
+/// `llz run` as a chain: Reason > Reason > ... > Output.
+///
+/// Each stage is a complete generation on a freshly reset context, prompted by
+/// its template with the earlier text filled in, so a model that "thinks twice"
+/// needs nothing from llz beyond enough stages. Reasoning stages print to stderr
+/// as they run. The answer streams to stdout, which carries nothing else.
+fn cmd_run_chain(args: &[String], path: &str) -> i32 {
     let prompt_text = flag(args, "-p")
         .or_else(|| flag(args, "--prompt"))
         .unwrap_or("Once upon a time,");
-    let reasoner_tokens = parse_usize(
-        args,
-        "--reasoner-tokens",
-        parse_usize(args, "-n", parse_usize(args, "--tokens", 128)),
-    );
-    let output_tokens = parse_usize(args, "-n", parse_usize(args, "--tokens", 128));
-    let reasoner_tpl = flag(args, "--reasoner-template").unwrap_or(
-        "Reason through the request step by step.\n\nRequest:\n{prompt}\n\nReasoning:\n",
-    );
-    let output_tpl = flag(args, "--output-template").unwrap_or(
-        "Use the reasoning to produce the final answer.\n\nRequest:\n{prompt}\n\nReasoning:\n{reasoning}\n\nAnswer:\n",
-    );
-
-    eprintln!("llz: dual mode | reasoner={reasoner_path} | output={output_path}");
-
-    let reasoner_prompt = reasoner_tpl.replace("{prompt}", prompt_text);
-    eprintln!("llz: stage 1/2 reasoning...");
-    let (reasoning, rstats) =
-        match run_one_model(args, reasoner_path, &reasoner_prompt, reasoner_tokens, true) {
-            Ok(v) => v,
+    let stages = match plan_stages(args, path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let quiet = has(args, "--no-stream");
+    let n = stages.len();
+    eprintln!("llz: {n} stage(s)");
+    // Consecutive stages on the same weights share one load.
+    let mut loaded: Option<(&str, Runner)> = None;
+    let mut transcript = String::new();
+    let mut reasoning = String::new();
+    for (i, st) in stages.iter().enumerate() {
+        let echo = if quiet {
+            Echo::Quiet
+        } else if i + 1 == n {
+            Echo::Stdout
+        } else {
+            Echo::Stderr
+        };
+        let earlier = if i == 0 { None } else { Some((reasoning.trim(), transcript.as_str())) };
+        let input = match expand_template(st.template, &stage_values(prompt_text, earlier)) {
+            Ok(s) => s,
             Err(e) => {
-                eprintln!("error: reasoner: {e}");
-                return 1;
+                eprintln!("error: stage {}/{n}: {e}", i + 1);
+                return 2;
             }
         };
-    eprintln!(
-        "llz: reasoner done | prefill {:.1} tok/s | decode {:.2} tok/s",
-        rstats.prefill_tps(),
-        rstats.decode_tps()
-    );
-
-    let output_prompt = output_tpl
-        .replace("{prompt}", prompt_text)
-        .replace("{reasoning}", reasoning.trim());
-    eprintln!("llz: stage 2/2 output...");
-    let (answer, ostats) =
-        match run_one_model(args, output_path, &output_prompt, output_tokens, false) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("error: output: {e}");
-                return 1;
+        if !matches!(&loaded, Some((p, _)) if *p == st.model) {
+            // Free the previous weights before the next model is read in.
+            let _ = loaded.take();
+            match load_runner(args, st.model) {
+                Ok(r) => {
+                    eprintln!("llz: loaded {}", st.model);
+                    loaded = Some((st.model, r));
+                }
+                Err(e) => {
+                    eprintln!("error: stage {}/{n} ({}): {e}", i + 1, st.model);
+                    return 1;
+                }
             }
-        };
-    eprintln!(
-        "llz: output done | prefill {:.1} tok/s | decode {:.2} tok/s",
-        ostats.prefill_tps(),
-        ostats.decode_tps()
-    );
-    println!("{answer}");
+        }
+        let runner = &mut loaded.as_mut().expect("loaded above").1;
+        eprintln!(
+            "llz: stage {}/{n} ({}) | {} prompt characters",
+            i + 1,
+            st.model,
+            input.chars().count()
+        );
+        let (text, stats) = generate_stage(runner, args, &input, st.max_tokens, echo);
+        eprintln!(
+            "llz: stage {}/{n} done | prefill {:.1} tok/s | decode {:.2} tok/s",
+            i + 1,
+            stats.prefill_tps(),
+            stats.decode_tps()
+        );
+        transcript.push_str(&text);
+        transcript.push('\n');
+        reasoning = text;
+    }
+    if quiet {
+        println!("{reasoning}");
+    } else {
+        println!();
+    }
     0
 }
 
-fn run_one_model(
-    args: &[String],
-    path: &str,
-    prompt_text: &str,
-    max_tokens: usize,
-    stream: bool,
-) -> Result<(String, model::Stats), String> {
+/// Load one model with the run's plan, thread count and KV-cache settings.
+fn load_runner(args: &[String], path: &str) -> Result<Runner, String> {
     let mut plan = backend::Plan::fallback(0, "cpu");
     if let Some(pp) = flag(args, "--plan") {
-        let txt =
-            std::fs::read_to_string(pp).map_err(|e| format!("cannot read plan {pp}: {e}"))?;
+        let txt = std::fs::read_to_string(pp).map_err(|e| format!("cannot read plan {pp}: {e}"))?;
         plan = backend::Plan::from_json(&txt, pp).map_err(|e| format!("bad plan {pp}: {e}"))?;
     }
     if let Some(d) = flag(args, "--device") {
@@ -638,7 +902,6 @@ fn run_one_model(
     }
     let threads = parse_usize(args, "--threads", plan.threads);
     let n_ctx = parse_usize(args, "--ctx", 2048);
-
     let mut model = Model::load(path, threads)?;
     model.cpu.quf_base_only = has(args, "--quf-base");
     let (kk, kv) = keep_flags(args);
@@ -648,13 +911,25 @@ fn run_one_model(
     if let Some(v) = kv {
         model.kv_keep_v = v;
     }
+    let mut runner = Runner::new(model, n_ctx);
+    runner.set_plan(plan);
+    Ok(runner)
+}
 
+/// Generate one stage's text. `echo` says where its tokens are shown as they
+/// arrive; the text is returned in every case.
+fn generate_stage(
+    runner: &mut Runner,
+    args: &[String],
+    prompt_text: &str,
+    max_tokens: usize,
+    echo: Echo,
+) -> (String, model::Stats) {
     let mut prompt_ids = Vec::new();
-    model.tok.encode(prompt_text, &mut prompt_ids);
+    runner.model.tok.encode(prompt_text, &mut prompt_ids);
     if prompt_ids.is_empty() {
-        prompt_ids.push(model.cfg.bos);
+        prompt_ids.push(runner.model.cfg.bos);
     }
-
     let params = GenParams {
         max_tokens,
         temp: parse_f32(args, "--temp", 0.8),
@@ -663,28 +938,33 @@ fn run_one_model(
         repeat_penalty: parse_f32(args, "--repeat-penalty", 1.1),
         seed: parse_usize(args, "--seed", 1234) as u64,
     };
-
-    let mut runner = Runner::new(model, n_ctx);
     let tok = runner.model.tok.clone();
     let mut text = String::new();
     let mut utf8 = tokenizer::Utf8Stream::default();
     let (_ids, stats) = runner.generate(&prompt_ids, &params, |id| {
         let piece = utf8.push(&tok.decode_bytes(&[id], false));
+        echo_piece(echo, &piece);
         text.push_str(&piece);
-        if stream {
+    });
+    let tail = utf8.finish();
+    echo_piece(echo, &tail);
+    text.push_str(&tail);
+    (text, stats)
+}
+
+/// Show one piece of generated text where `echo` says, and nowhere else.
+fn echo_piece(echo: Echo, piece: &str) {
+    match echo {
+        Echo::Quiet => {}
+        Echo::Stderr => {
+            eprint!("{piece}");
+            let _ = std::io::stderr().flush();
+        }
+        Echo::Stdout => {
             print!("{piece}");
             let _ = std::io::stdout().flush();
         }
-    });
-    let tail = utf8.finish();
-    text.push_str(&tail);
-    if stream {
-        print!("{tail}");
     }
-    if stream {
-        println!();
-    }
-    Ok((text, stats))
 }
 
 fn cmd_logits(args: &[String]) -> i32 {
