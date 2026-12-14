@@ -1016,24 +1016,14 @@ impl Runner {
                 tick.mark(4); // kv_write
                 let (kv_head_major, n_ctx_hm, kv_stride_hm) = (self.kv_head_major, self.n_ctx, self.kv_stride);
 
-                for (t, (qt, at)) in q.chunks_exact(nq).zip(attn.chunks_exact_mut(nq)).enumerate() {
-                    for h in 0..n_head {
-                        let kvh = h * n_kv / n_head;
-                        let (start, stride, head) = Self::kv_view(kv_head_major, n_ctx_hm, kv_stride_hm, kvh, hd);
-                        cpu.attn_head(
-                            &qt[h * hd..(h + 1) * hd],
-                            &self.kv_k[slot][start..],
-                            &self.kv_v[slot][start..],
-                            &mut at[h * hd..(h + 1) * hd],
-                            &mut s.scores,
-                            pos0 + t + 1,
-                            stride,
-                            hd,
-                            head,
-                            scale,
-                        );
-                    }
-                }
+                attn_batch(
+                    cpu,
+                    &q,
+                    &self.kv_k[slot],
+                    &self.kv_v[slot],
+                    &mut attn,
+                    AttnShape { pos0, n, n_ctx: n_ctx_hm, kv_head_major, kv_stride: kv_stride_hm, n_head, n_kv, hd, scale },
+                );
                 tick.mark(5); // attn
 
                 quantize(cpu, &attn, nq, &mut q8);
@@ -1462,6 +1452,83 @@ impl Runner {
     #[allow(dead_code)]
     pub fn logit_checksum(&self) -> f64 {
         self.s.logits.iter().map(|v| *v as f64).sum::<f64>() / self.s.logits.len().max(1) as f64
+    }
+}
+
+/// Shape of one batched attention call.
+struct AttnShape {
+    pos0: usize,
+    n: usize,
+    n_ctx: usize,
+    kv_head_major: bool,
+    kv_stride: usize,
+    n_head: usize,
+    n_kv: usize,
+    hd: usize,
+    scale: f32,
+}
+
+/// Batches at least this long spread their attention over the pool's threads.
+/// Shorter ones stay on the calling thread: spawning costs more than they save.
+const PAR_ATTN_MIN_TOKENS: usize = 32;
+
+/// Everything one batched attention call reads, shared by its pool tasks.
+struct AttnJob<'a> {
+    cpu: &'a crate::backend::cpu::Cpu,
+    q: &'a [f32],
+    kc: &'a [f32],
+    vc: &'a [f32],
+    /// Output rows, `n * n_head * head_dim` floats. Each task writes only the
+    /// rows it owns, so tasks never alias.
+    attn: *mut f32,
+    sh: AttnShape,
+}
+
+/// The rows `idx`, `idx + count`, ... of the batch. Round-robin matters: token
+/// `t` reads `pos0 + t + 1` keys, so dealing rows out by index keeps the long
+/// late rows from piling onto one task. Each row is independent once the K/V
+/// rows are written, so the result is bit-identical to the serial loop.
+fn attn_rows(job: &AttnJob, idx: usize, count: usize) {
+    let AttnShape { pos0, n, n_ctx, kv_head_major, kv_stride, n_head, n_kv, hd, scale } = job.sh;
+    let nq = n_head * hd;
+    let mut scores = vec![0.0f32; n_ctx];
+    for t in (idx..n).step_by(count) {
+        let qt = &job.q[t * nq..(t + 1) * nq];
+        // SAFETY: row `t` belongs to exactly one `idx` (`t % count == idx`), and
+        // the caller keeps `attn` alive until every task has returned.
+        let at = unsafe { std::slice::from_raw_parts_mut(job.attn.add(t * nq), nq) };
+        for h in 0..n_head {
+            let kvh = h * n_kv / n_head;
+            let (start, stride, head) = Runner::kv_view(kv_head_major, n_ctx, kv_stride, kvh, hd);
+            job.cpu.attn_head(
+                &qt[h * hd..(h + 1) * hd],
+                &job.kc[start..],
+                &job.vc[start..],
+                &mut at[h * hd..(h + 1) * hd],
+                &mut scores,
+                pos0 + t + 1,
+                stride,
+                hd,
+                head,
+                scale,
+            );
+        }
+    }
+}
+
+unsafe fn attn_rows_task(arg: usize, idx: usize, count: usize) {
+    attn_rows(&*(arg as *const AttnJob), idx, count);
+}
+
+/// Causal attention for a whole prefill batch, once its K/V rows are written.
+/// Batches of `PAR_ATTN_MIN_TOKENS` or more are spread over the pool's threads.
+fn attn_batch(cpu: &crate::backend::cpu::Cpu, q: &[f32], kc: &[f32], vc: &[f32], attn: &mut [f32], sh: AttnShape) {
+    let threads = if sh.n < PAR_ATTN_MIN_TOKENS { 1 } else { cpu.threads().max(1) };
+    let job = AttnJob { cpu, q, kc, vc, attn: attn.as_mut_ptr(), sh };
+    if threads == 1 {
+        attn_rows(&job, 0, 1);
+    } else {
+        cpu.run_each(attn_rows_task, &job as *const AttnJob as usize, threads);
     }
 }
 

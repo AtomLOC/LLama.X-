@@ -328,6 +328,11 @@ impl Task {
                 self.rows,
                 self.k,
             ),
+            // Callback: `w` is an `unsafe fn(arg, index, count)`, `x` the argument.
+            CALLBACK => {
+                let f: unsafe fn(usize, usize, usize) = std::mem::transmute(self.w);
+                f(self.x, self.rows, self.k)
+            }
             12 => ffi::llz_gemv_q4_0_quad(
                 self.w as *const u8,
                 self.x as *const u8,
@@ -355,6 +360,8 @@ impl Task {
 }
 
 const MAX_TASKS: usize = 128;
+/// Task kind for `Cpu::run_each` callbacks. Outside the GEMV kind ids.
+const CALLBACK: u8 = 255;
 /// Tasks per thread. Fine chunks matter on a hybrid CPU: the low-power cores
 /// are several times slower than the P-cores, and with coarse chunks a single
 /// straggler decides when the whole round finishes.
@@ -682,6 +689,17 @@ impl Cpu {
 
     pub fn threads(&self) -> usize {
         self.threads
+    }
+
+    /// Run `f(arg, i, count)` for each `i` in `0..count` on the pool, the caller
+    /// included, and return once all have finished. For work that is not a GEMV
+    /// (the batched attention), so it shares the pool's barrier instead of
+    /// spawning threads per call.
+    pub fn run_each(&self, f: unsafe fn(usize, usize, usize), arg: usize, count: usize) {
+        let tasks: Vec<Task> = (0..count)
+            .map(|i| Task { kind: CALLBACK, w: f as usize, w2: 0, x: arg, y: 0, rows: i, k: count, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 })
+            .collect();
+        self.pool.run_tasks(&tasks);
     }
 
     /// Quantize a row of activations once, so several weight matrices can
