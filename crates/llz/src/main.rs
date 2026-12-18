@@ -10,6 +10,7 @@ mod kquant;
 mod model;
 mod quf;
 mod sampler;
+mod serve;
 mod tensor;
 mod tokenizer;
 mod unicode;
@@ -34,6 +35,7 @@ USAGE:
   llz logits <model.gguf> --ids a,b,c       top logits for a token sequence
   llz ppl <model.gguf> [--text STR]         perplexity of fixed text
   llz run <model.gguf> [options]            generate text
+  llz serve <model.gguf> [options]          OpenAI-compatible HTTP on 127.0.0.1 (LLZ_API_KEY)
   llz bench <model.gguf> [options]          end-to-end tokens/s
   llz bench-kernels [options]               kernel microbenchmarks
   llz decompile <model> -o <out.gguf>       dequantize QUF/GGUF to plain GGUF
@@ -112,6 +114,7 @@ fn main() {
         "info" => cmd_info(rest),
         "tokenize" => cmd_tokenize(rest),
         "run" => cmd_run(rest),
+        "serve" => cmd_serve(rest),
         "logits" => cmd_logits(rest),
         "ppl" => cmd_ppl(rest),
         "bench" => cmd_bench(rest),
@@ -888,6 +891,82 @@ fn cmd_run_chain(args: &[String], path: &str) -> i32 {
         println!();
     }
     0
+}
+
+/// `llz serve`: an OpenAI-compatible endpoint over one model. The threat model is in serve.rs.
+fn cmd_serve(args: &[String]) -> i32 {
+    let with_value = [
+        "--host",
+        "--port",
+        "--model-id",
+        "--plan",
+        "--device",
+        "--threads",
+        "--ctx",
+        "--kv-iquf-keep-k",
+        "--kv-iquf-keep-v",
+    ];
+    let rest = positional(args, &with_value);
+    let Some(path) = rest.first().cloned() else {
+        eprintln!("usage: llz serve <model.gguf|.quf> [--port 8080] [--host 127.0.0.1] [--model-id NAME] [--ctx N]");
+        eprintln!("       set LLZ_API_KEY to require `Authorization: Bearer <key>` on every request");
+        return 2;
+    };
+    if rest.len() > 1 {
+        eprintln!("error: unused argument(s) `{}`", rest[1..].join(" "));
+        return 2;
+    }
+    let ip: std::net::IpAddr = match flag(args, "--host").unwrap_or("127.0.0.1") {
+        "localhost" => std::net::Ipv4Addr::LOCALHOST.into(),
+        h => match h.parse() {
+            Ok(ip) => ip,
+            Err(_) => {
+                eprintln!("error: --host `{h}` is not an IP address");
+                return 2;
+            }
+        },
+    };
+    if !ip.is_loopback() {
+        eprintln!("error: llz serve listens on loopback only; {ip} is not a loopback address");
+        return 2;
+    }
+    let port = parse_usize(args, "--port", 8080);
+    if port == 0 || port > u16::MAX as usize {
+        eprintln!("error: --port must be between 1 and 65535");
+        return 2;
+    }
+
+    let runner = match load_runner(args, &path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let tok = runner.model.tok.clone();
+    let template_text = gguf::Gguf::open(&path).ok().and_then(|g| {
+        g.get("tokenizer.chat_template").and_then(|v| v.as_str()).map(str::to_string)
+    });
+    let model_id = flag(args, "--model-id").map(str::to_string).unwrap_or_else(|| {
+        std::path::Path::new(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("llz")
+            .to_string()
+    });
+    let cfg = serve::ServeConfig {
+        model_id,
+        api_key: std::env::var("LLZ_API_KEY").ok().filter(|k| !k.is_empty()),
+        chat: serve::ChatTemplate::detect(template_text.as_deref()),
+    };
+    let addr = std::net::SocketAddr::new(ip, port as u16);
+    match serve::run(addr, runner, tok, cfg) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
 }
 
 /// Load one model with the run's plan, thread count and KV-cache settings.
