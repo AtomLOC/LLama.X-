@@ -15,7 +15,8 @@
 //!   - headers, bodies and prompts are size-capped, and chunked bodies are refused
 //!     rather than parsed;
 //!   - an optional bearer key (`LLZ_API_KEY`, not a flag: argv is visible to other
-//!     users) is compared in constant time.
+//!     users) is compared in constant time. `GET /health` is exempt: it reveals
+//!     nothing but "ok", and the Host and Origin checks still apply to it.
 //! One request runs at a time, because the runner owns the KV cache. Each request
 //! starts from an empty cache; prompts are not reused across requests.
 
@@ -544,7 +545,10 @@ fn dispatch<S: Write>(
         Some(h) if loopback_host(h) => {}
         _ => return Err(refuse(403, "Host must be localhost, 127.0.0.1 or ::1")),
     }
-    if let Some(key) = &cfg.api_key {
+    // /health is exempt from the key: it reveals nothing beyond "ok", and a runtime
+    // probe must be able to read it before it has a key to send.
+    let health = req.method == "GET" && req.path == "/health";
+    if let Some(key) = cfg.api_key.as_deref().filter(|_| !health) {
         let want = format!("Bearer {key}");
         let got = req.header("authorization").unwrap_or("");
         if !constant_time_eq(got.as_bytes(), want.as_bytes()) {
@@ -791,9 +795,10 @@ mod tests {
     }
 
     #[test]
-    fn api_key_is_required_when_set() {
+    fn api_key_is_required_when_set_except_for_health() {
         let keyed = cfg(None, Some("s3cret"));
-        assert!(exchange(&get("/health", "127.0.0.1"), &keyed).0.contains(" 401 "));
+        assert!(exchange(&get("/health", "127.0.0.1"), &keyed).0.contains(" 200 "));
+        assert!(exchange(&get("/v1/models", "127.0.0.1"), &keyed).0.contains(" 401 "));
         let ok = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer s3cret\r\n\r\n";
         assert!(exchange(ok, &keyed).0.contains(" 200 "));
     }
