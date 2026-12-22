@@ -1,6 +1,7 @@
 //! Weight storage. Quantized formats keep their blocks exactly as GGUF stores
 //! them so the Zig kernels can consume them in place.
 
+use std::borrow::Cow;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -258,6 +259,16 @@ impl Tensor {
         let mut out = vec![0.0f32; self.cols];
         self.row_into(row, &mut out);
         out
+    }
+
+    /// One row as f32, borrowed when the tensor already stores f32. Norms and
+    /// biases do in every file this runtime reads, so the decode loop borrows
+    /// them instead of copying a fresh vector per layer per token.
+    pub fn row_cow(&self, row: usize) -> Cow<'_, [f32]> {
+        match &self.w {
+            Weight::F32(v) => Cow::Borrowed(&v[row * self.cols..(row + 1) * self.cols]),
+            _ => Cow::Owned(self.row_f32(row)),
+        }
     }
 
     pub fn row_into(&self, row: usize, out: &mut [f32]) {
