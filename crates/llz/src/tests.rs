@@ -1094,8 +1094,8 @@ fn unpack_refuses_an_undecodable_tensor_before_it_writes_anything() {
     let f32_bytes: Vec<u8> = (0..32).flat_map(|i| (i as f32).to_le_bytes()).collect();
     write_gguf(src, 3, &[], &[
         ("ok".to_string(), DType::F32, vec![32u64], f32_bytes),
-        // Q4_1 is a real GGUF type this build does not decode.
-        ("q41".to_string(), DType::Q4_1, vec![32u64], vec![0u8; 20]),
+        // Q8_1 is a real GGUF type this build does not decode (it stays refused).
+        ("q81".to_string(), DType::Q8_1, vec![32u64], vec![0u8; 36]),
     ])
     .unwrap();
 
@@ -1109,7 +1109,7 @@ fn unpack_refuses_an_undecodable_tensor_before_it_writes_anything() {
 
     // Native mode copies the stored bytes, so the same file unpacks.
     unpack(src, out.to_str().unwrap(), Mode::Native).unwrap();
-    assert_eq!(std::fs::read(out.join("q41.bin")).unwrap(), vec![0u8; 20]);
+    assert_eq!(std::fs::read(out.join("q81.bin")).unwrap(), vec![0u8; 36]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
