@@ -805,6 +805,7 @@ impl Cpu {
             return;
         };
         let k = ws[0].cols;
+        assert!(xq.len() >= k / 32 * 34, "gemv_multi_prepared: activation too short");
         for (w, y) in ws.iter().zip(ys.iter()) {
             assert_eq!(w.cols, k, "gemv_multi_prepared needs a shared activation width");
             assert!(y.len() >= w.rows, "gemv_multi_prepared output rows");
@@ -861,6 +862,7 @@ impl Cpu {
             return;
         }
         let k = ws[0].cols;
+        assert!(xq.len() >= n * (k / 32 * 34), "gemm_prepared: {n} activations need {} bytes", n * (k / 32 * 34));
         for (w, y) in ws.iter().zip(ys.iter()) {
             assert_eq!(w.cols, k, "gemm_prepared needs a shared activation width");
             assert!(y.len() >= w.rows * n, "gemm_prepared output rows");
@@ -900,7 +902,7 @@ impl Cpu {
             let rb = raw.len() / w.rows;
             let share = budget * w.rows / total_rows.max(1);
             // Leave a task for every matrix still to be queued.
-            let room = MAX_TASKS - count - (ws.len() - i - 1);
+            let room = MAX_TASKS.saturating_sub(count + (ws.len() - i - 1));
             let chunks = share.max(1).min(w.rows).min(room);
             for c in 0..chunks {
                 let row0 = w.rows * c / chunks;
@@ -929,6 +931,8 @@ impl Cpu {
 
     /// GEMV against activations already quantized by `quantize_act`.
     pub fn gemv_prepared(&self, w: &Tensor, xq: &[u8], y: &mut [f32]) {
+        assert!(xq.len() >= w.cols / 32 * 34 || !self.is_quantized(w), "gemv_prepared: activation too short");
+        assert!(y.len() >= w.rows, "gemv_prepared output rows");
         match &w.w {
             Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) | Weight::Block(..) => {
                 let kind = KKind::from_dtype(w.w.dtype()).expect("block dtype");
@@ -1295,6 +1299,9 @@ impl Cpu {
     }
 
     pub fn rmsnorm(&self, x: &[f32], w: &[f32], out: &mut [f32], eps: f32) {
+        // The kernel reads `x.len()` weights and writes as many outputs. A norm
+        // tensor shorter than the hidden state would otherwise be read past its end.
+        assert!(w.len() >= x.len() && out.len() >= x.len(), "rmsnorm needs {} weights and outputs", x.len());
         unsafe { ffi::llz_rmsnorm(x.as_ptr(), w.as_ptr(), out.as_mut_ptr(), x.len(), eps) }
     }
 
@@ -1303,6 +1310,7 @@ impl Cpu {
     /// a head in place without a scratch copy.
     pub fn rmsnorm_inplace(&self, x: &mut [f32], w: &[f32], eps: f32) {
         let n = x.len();
+        assert!(w.len() >= n, "rmsnorm needs {n} weights");
         unsafe { ffi::llz_rmsnorm(x.as_ptr(), w.as_ptr(), x.as_mut_ptr(), n, eps) }
     }
 
@@ -1326,6 +1334,7 @@ impl Cpu {
         neox: bool,
     ) {
         assert!(cos.len() >= head_dim / 2 && sin.len() >= head_dim / 2);
+        assert!(q.len() >= n_head * head_dim && k.len() >= n_kv * head_dim, "rope needs the q and k rows");
         unsafe {
             ffi::llz_rope_apply(
                 q.as_mut_ptr(),
@@ -1341,11 +1350,12 @@ impl Cpu {
     }
 
     pub fn silu_mul(&self, gate: &mut [f32], up: &[f32], out: &mut [f32]) {
+        assert!(gate.len() >= out.len() && up.len() >= out.len(), "silu_mul needs {} values", out.len());
         unsafe { ffi::llz_silu_mul(gate.as_mut_ptr(), up.as_ptr(), out.as_mut_ptr(), out.len()) }
     }
 
     pub fn add_inplace(&self, dst: &mut [f32], src: &[f32]) {
-        debug_assert_eq!(dst.len(), src.len());
+        assert_eq!(dst.len(), src.len(), "add_inplace needs equal lengths");
         unsafe { ffi::llz_add_inplace(dst.as_mut_ptr(), src.as_ptr(), dst.len()) }
     }
 
@@ -1363,6 +1373,12 @@ impl Cpu {
         h: usize,
         scale: f32,
     ) {
+        let reach = n_ctx.saturating_sub(1) * kv_stride + (h + 1) * head_dim;
+        assert!(
+            q.len() >= head_dim && out.len() >= head_dim && scores.len() >= n_ctx,
+            "attn_head needs q/out of {head_dim} values and {n_ctx} scores"
+        );
+        assert!(kc.len() >= reach && vc.len() >= reach, "attn_head KV cache is shorter than {reach} values");
         unsafe {
             ffi::llz_attn_head(
                 q.as_ptr(),

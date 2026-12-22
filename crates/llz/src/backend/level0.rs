@@ -29,10 +29,13 @@ pub struct L0Device {
 // ------------------------------------------------------------------ dlopen
 
 #[cfg(windows)]
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+#[cfg(windows)]
 mod dynlib {
     use std::ffi::c_void;
     extern "system" {
-        pub fn LoadLibraryA(name: *const u8) -> *mut c_void;
+        pub fn LoadLibraryExA(name: *const u8, file: *mut c_void, flags: u32) -> *mut c_void;
         pub fn GetProcAddress(h: *mut c_void, name: *const u8) -> *mut c_void;
         #[allow(dead_code)]
         pub fn FreeLibrary(h: *mut c_void) -> i32;
@@ -44,7 +47,9 @@ fn load_lib(name: &str) -> Option<*mut c_void> {
     let mut c = Vec::with_capacity(name.len() + 1);
     c.extend_from_slice(name.as_bytes());
     c.push(0);
-    let h = unsafe { dynlib::LoadLibraryA(c.as_ptr()) };
+    // Only System32 is searched. A bare name searches the application's own
+    // directory first, so a planted driver DLL beside llz.exe would load.
+    let h = unsafe { dynlib::LoadLibraryExA(c.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if h.is_null() {
         None
     } else {

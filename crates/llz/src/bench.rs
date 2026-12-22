@@ -71,8 +71,8 @@ pub fn quf_kernels_sized(threads: usize, rows: usize, cols: usize) -> Vec<Kernel
         cols,
         w: Weight::Quf {
             scheme: Quf::Q12R,
-            base: Box::new(Weight::Q4_0(base)),
-            res: Box::new(Weight::Q8_0(res)),
+            base: Box::new(Weight::Q4_0(base.into())),
+            res: Box::new(Weight::Q8_0(res.into())),
         },
     };
     let flops = 2.0 * (rows as f64) * (cols as f64);
@@ -116,8 +116,8 @@ pub fn formats_sized(threads: usize, rows: usize, cols: usize) -> Vec<KernelRow>
     let bf16: Vec<u8> = wf.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
     // Q4_0 first: it is the baseline every other row's speedup is taken against.
     let mut weights = vec![
-        ("q4_0 (zig)".to_string(), Weight::Q4_0(quantize_q4_0(&wf))),
-        ("bf16 (zig)".to_string(), Weight::Bf16(bf16)),
+        ("q4_0 (zig)".to_string(), Weight::Q4_0(quantize_q4_0(&wf).into())),
+        ("bf16 (zig)".to_string(), Weight::Bf16(bf16.into())),
     ];
     for dtype in [
         DType::Q4_1,
@@ -136,7 +136,7 @@ pub fn formats_sized(threads: usize, rows: usize, cols: usize) -> Vec<KernelRow>
     ] {
         let raw = fill_finite(dtype, 0x2468_ace1, rows * dtype.row_bytes(cols));
         let path = if dtype.decoded_in_rust() && !dtype.is_intq() { "rust" } else { "zig" };
-        weights.push((format!("{} ({path})", dtype.name()), Weight::Block(dtype, raw)));
+        weights.push((format!("{} ({path})", dtype.name()), Weight::Block(dtype, raw.into())));
     }
 
     let flops = 2.0 * rows as f64 * cols as f64;
@@ -186,7 +186,7 @@ pub fn kernels_sized(threads: usize, with_gpu: bool, rows: usize, cols: usize) -
     let wf: Vec<f32> = (0..rows * cols).map(|_| rng(&mut seed)).collect();
     let x: Vec<f32> = (0..cols).map(|_| rng(&mut seed)).collect();
     let q4 = quantize_q4_0(&wf);
-    let t = Tensor { name: "bench".into(), rows, cols, w: Weight::Q4_0(q4.clone()) };
+    let t = Tensor { name: "bench".into(), rows, cols, w: Weight::Q4_0(q4.clone().into()) };
 
     let flops = 2.0 * (rows as f64) * (cols as f64);
     let mut out = Vec::new();
@@ -472,7 +472,7 @@ pub fn model_bench(
     // a long conversation. `--prompt-tokens` fills the context with BOS copies.
     let prompt_len = prompt_tokens.max(1);
     let n_ctx = prompt_len + n_predict + 8;
-    let mut runner = Runner::new(model, n_ctx);
+    let mut runner = Runner::new(model, n_ctx)?;
     let prompt: Vec<u32> = vec![runner.model.cfg.bos; prompt_len];
     let gp = GenParams { max_tokens: n_predict, temp: 0.0, top_k: 1, top_p: 1.0, repeat_penalty: 1.0, seed: 7 };
     let (_, stats) = runner.generate(&prompt, &gp, |_| {});

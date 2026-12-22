@@ -595,7 +595,13 @@ fn cmd_run(args: &[String]) -> i32 {
         seed: parse_usize(args, "--seed", 1234) as u64,
     };
 
-    let mut runner = Runner::new(model, n_ctx);
+    let mut runner = match Runner::new(model, n_ctx) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
     eprintln!("llz: loaded {} ({})", path, n_ctx);
     eprintln!("llz: plan {} ({} ops, device {}, threads {})", plan.source, plan.ops, plan.device, runner.threads());
     if stream {
@@ -638,7 +644,13 @@ fn cmd_run(args: &[String]) -> i32 {
                 );
                 return 1;
             }
-            Some(Runner::new(dmodel, n_ctx))
+            Some(match Runner::new(dmodel, n_ctx) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: draft model: {e}");
+                    return 1;
+                }
+            })
         };
         eprintln!("llz: draft {dp}");
         let mut ds = (0usize, 0usize);
@@ -992,7 +1004,7 @@ fn load_runner(args: &[String], path: &str) -> Result<Runner, String> {
     if let Some(v) = kv {
         model.kv_keep_v = v;
     }
-    let mut runner = Runner::new(model, n_ctx);
+    let mut runner = Runner::new(model, n_ctx)?;
     runner.set_plan(plan);
     Ok(runner)
 }
@@ -1075,7 +1087,13 @@ fn cmd_logits(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let mut runner = Runner::new(model, 512);
+    let mut runner = match Runner::new(model, 512) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
     for (i, id) in ids.iter().enumerate() {
         runner.forward(*id, i + 1 == ids.len());
     }
@@ -1143,7 +1161,13 @@ fn cmd_ppl(args: &[String]) -> i32 {
     let text = flag(args, "--text").unwrap_or(PPL_TEXT);
     let mut ids = Vec::new();
     model.tok.encode(text, &mut ids);
-    let mut runner = Runner::new(model, ctx);
+    let mut runner = match Runner::new(model, ctx) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
     let n = ids.len().min(runner.n_ctx);
     if n < 2 {
         eprintln!("error: text tokenizes to fewer than 2 tokens");

@@ -523,7 +523,7 @@ mod tests {
         ];
         for dtype in formats {
             let raw = fill_finite(dtype, 0x1234_5678, rows * dtype.row_bytes(k));
-            let t = Tensor { name: "t".into(), rows, cols: k, w: Weight::Block(dtype, raw) };
+            let t = Tensor { name: "t".into(), rows, cols: k, w: Weight::Block(dtype, raw.into()) };
             let mut got = vec![0f32; rows];
             cpu.gemv_prepared(&t, &xq, &mut got);
             let mut want = vec![0f32; rows];

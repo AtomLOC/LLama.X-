@@ -1,7 +1,41 @@
 //! Weight storage. Quantized formats keep their blocks exactly as GGUF stores
 //! them so the Zig kernels can consume them in place.
 
+use std::ops::Deref;
+use std::sync::Arc;
+
 use crate::gguf::{DType, Gguf, TensorInfo};
+
+/// A byte range of a shared file image. A model's block-format weights all view
+/// the one buffer the file was read into, so loading copies no tensor data.
+#[derive(Clone)]
+pub struct Bytes {
+    buf: Arc<Vec<u8>>,
+    off: usize,
+    len: usize,
+}
+
+impl Bytes {
+    /// The `len` bytes at `off` of `buf`. The range must lie inside `buf`.
+    pub fn view(buf: &Arc<Vec<u8>>, off: usize, len: usize) -> Bytes {
+        assert!(off.checked_add(len).is_some_and(|end| end <= buf.len()), "tensor bytes outside the file image");
+        Bytes { buf: Arc::clone(buf), off, len }
+    }
+}
+
+impl From<Vec<u8>> for Bytes {
+    fn from(v: Vec<u8>) -> Bytes {
+        let len = v.len();
+        Bytes { buf: Arc::new(v), off: 0, len }
+    }
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.off..self.off + self.len]
+    }
+}
 
 /// The six QUF pairs. The name counts nominal weight bits: Q8+Q4 is QUF12, and
 /// the trailing `R` swaps which stage is the base.
@@ -101,17 +135,17 @@ impl Quf {
 #[derive(Clone)]
 pub enum Weight {
     F32(Vec<f32>),
-    F16(Vec<u8>),
-    Q4_0(Vec<u8>),
-    Q8_0(Vec<u8>),
-    Q2_0(Vec<u8>),
-    Q3_0(Vec<u8>),
+    F16(Bytes),
+    Q4_0(Bytes),
+    Q8_0(Bytes),
+    Q2_0(Bytes),
+    Q3_0(Bytes),
     /// Brain-float weights: the top half of an f32, multiplied by f32 activations.
-    Bf16(Vec<u8>),
+    Bf16(Bytes),
     /// Any other block format; `dtype` says which. Q2_K..Q6_K and the legacy
     /// Q4_1/Q5_0/Q5_1 run in the Zig kernels; the IQ quants, Q8_K, MXFP4 and the
     /// ternary formats are decoded and multiplied in Rust.
-    Block(DType, Vec<u8>),
+    Block(DType, Bytes),
     /// A base stream plus the residual stream that refines it.
     Quf { scheme: Quf, base: Box<Weight>, res: Box<Weight> },
 }
@@ -172,7 +206,7 @@ impl Tensor {
         // Checked before the bytes are sliced: a format this build cannot decode
         // has no size it can trust, so its slice could run off the file.
         Tensor::check_supported(&info.name, info.dtype)?;
-        Tensor::from_raw(&info.name, info.dtype, info.rows(), info.cols(), g.tensor_bytes(info))
+        Tensor::from_bytes(&info.name, info.dtype, info.rows(), info.cols(), g.tensor_view(info))
     }
 
     /// Fails with the reason when this build cannot decode `dtype`.
@@ -189,8 +223,14 @@ impl Tensor {
     }
 
     /// A tensor of `rows` rows of `cols` values stored in `dtype`, back to back
-    /// in `raw`. Streaming readers build one of these per chunk of rows.
+    /// in `raw`. Streaming readers build one of these per chunk of rows; the
+    /// bytes are copied, because the caller reuses its scratch buffer.
     pub fn from_raw(name: &str, dtype: DType, rows: usize, cols: usize, raw: &[u8]) -> Result<Tensor, String> {
+        Tensor::from_bytes(name, dtype, rows, cols, Bytes::from(raw.to_vec()))
+    }
+
+    /// The zero-copy form of [`Tensor::from_raw`]: the tensor views `raw` in place.
+    pub fn from_bytes(name: &str, dtype: DType, rows: usize, cols: usize, raw: Bytes) -> Result<Tensor, String> {
         Tensor::check_supported(name, dtype)?;
         assert_eq!(raw.len(), dtype.row_bytes(cols) * rows, "tensor `{name}` size mismatch");
         let w = match dtype {
@@ -201,13 +241,13 @@ impl Tensor {
                     .map(|b| f32::from_le_bytes(*b))
                     .collect(),
             ),
-            DType::F16 => Weight::F16(raw.to_vec()),
-            DType::Bf16 => Weight::Bf16(raw.to_vec()),
-            DType::Q4_0 => Weight::Q4_0(raw.to_vec()),
-            DType::Q8_0 => Weight::Q8_0(raw.to_vec()),
-            DType::Q2_0 => Weight::Q2_0(raw.to_vec()),
-            DType::Q3_0 => Weight::Q3_0(raw.to_vec()),
-            d if d.is_legacy() || d.is_k() || d.decoded_in_rust() => Weight::Block(d, raw.to_vec()),
+            DType::F16 => Weight::F16(raw),
+            DType::Bf16 => Weight::Bf16(raw),
+            DType::Q4_0 => Weight::Q4_0(raw),
+            DType::Q8_0 => Weight::Q8_0(raw),
+            DType::Q2_0 => Weight::Q2_0(raw),
+            DType::Q3_0 => Weight::Q3_0(raw),
+            d if d.is_legacy() || d.is_k() || d.decoded_in_rust() => Weight::Block(d, raw),
             _ => unreachable!(),
         };
         Ok(Tensor { name: name.to_string(), rows, cols, w })

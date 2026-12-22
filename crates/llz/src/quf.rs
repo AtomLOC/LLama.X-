@@ -607,7 +607,7 @@ mod tests {
             kv_end: bytes.len(),
             data_start: bytes.len(),
             alignment: 32,
-            bytes,
+            bytes: std::sync::Arc::new(bytes),
         };
 
         let dir = std::env::temp_dir().join("llz-quf-rebuild-test");

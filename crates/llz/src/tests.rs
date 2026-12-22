@@ -394,7 +394,7 @@ fn bf16_gemv_matches_the_dequantized_reference() {
         raw.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
     }
     let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.37).cos()).collect();
-    let t = Tensor { name: "t".into(), rows, cols, w: Weight::Bf16(raw) };
+    let t = Tensor { name: "t".into(), rows, cols, w: Weight::Bf16(raw.into()) };
 
     // Float weights need no quantized scratch, so an empty slice is correct here.
     let cpu = Cpu::new(4);
@@ -422,7 +422,7 @@ fn quantized_gemv_matches_dequantized_reference() {
     };
     let w: Vec<f32> = (0..rows * cols).map(|_| rnd()).collect();
     let x: Vec<f32> = (0..cols).map(|_| rnd()).collect();
-    let t = Tensor { name: "t".into(), rows, cols, w: Weight::Q4_0(quantize_q4_0(&w)) };
+    let t = Tensor { name: "t".into(), rows, cols, w: Weight::Q4_0(quantize_q4_0(&w).into()) };
 
     let cpu = Cpu::new(2);
     let mut y = vec![0.0f32; rows];
@@ -527,7 +527,7 @@ fn parallel_decode_attention_is_bit_identical_to_serial() {
     let run = |threads: usize| -> Vec<u32> {
         let model = Model::load(tiny, threads).expect("tiny fixture loads");
         let vocab = model.cfg.vocab;
-        let mut r = Runner::new(model, 320);
+        let mut r = Runner::new(model, 320).expect("tiny runner builds");
         let n = 300;
         for i in 0..n {
             r.forward(((i * 7) % vocab) as u32, i + 1 == n);
@@ -567,7 +567,7 @@ fn quf_pair_refines_its_base_and_base_only_matches_it() {
         name: "q".into(),
         rows,
         cols,
-        w: Weight::Quf { scheme, base: Box::new(Weight::Q4_0(base.clone())), res: Box::new(Weight::Q8_0(res.clone())) },
+        w: Weight::Quf { scheme, base: Box::new(Weight::Q4_0(base.clone().into())), res: Box::new(Weight::Q8_0(res.clone().into())) },
     };
 
     // Pair error versus base-only error on the same weights.
@@ -611,7 +611,7 @@ fn quf_pair_refines_its_base_and_base_only_matches_it() {
     cpu_base.quf_base_only = true;
     let mut yb = vec![0.0f32; rows];
     cpu_base.gemv(&t, &x, &mut yb, &mut scratch);
-    let t4 = Tensor { name: "b".into(), rows, cols, w: Weight::Q4_0(b.clone()) };
+    let t4 = Tensor { name: "b".into(), rows, cols, w: Weight::Q4_0(b.clone().into()) };
     let mut y4 = vec![0.0f32; rows];
     cpu_base.gemv(&t4, &x, &mut y4, &mut scratch);
     for r in 0..rows {
@@ -639,7 +639,7 @@ fn fused_multi_gemv_is_bit_identical_to_separate_calls() {
     // One Q4_0, one Q8_0, one Q4_0: the fused round has to handle a mix.
     let mut mk = |r: usize, q8: bool| -> Tensor {
         let w: Vec<f32> = (0..r * cols).map(|_| next()).collect();
-        let w = if q8 { Weight::Q8_0(quantize_q8_0(&w)) } else { Weight::Q4_0(quantize_q4_0(&w)) };
+        let w = if q8 { Weight::Q8_0(quantize_q8_0(&w).into()) } else { Weight::Q4_0(quantize_q4_0(&w).into()) };
         Tensor { name: format!("t{r}"), rows: r, cols, w }
     };
     let ts = [mk(rows[0], false), mk(rows[1], true), mk(rows[2], false)];
@@ -698,8 +698,8 @@ fn quf_tensors_fall_back_instead_of_panicking() {
         cols,
         w: Weight::Quf {
             scheme: Quf::Q12R,
-            base: Box::new(Weight::Q4_0(base)),
-            res: Box::new(Weight::Q8_0(res)),
+            base: Box::new(Weight::Q4_0(base.into())),
+            res: Box::new(Weight::Q8_0(res.into())),
         },
     };
 
@@ -729,7 +729,7 @@ fn quf_tensors_fall_back_instead_of_panicking() {
     assert_eq!(one, fused, "gemv_multi_prepared must fall back for QUF");
 
     // and a plain Q4_0 tensor still takes the fused path with equal results
-    let t4 = Tensor { name: "q4".into(), rows, cols, w: Weight::Q4_0(quantize_q4_0(&w)) };
+    let t4 = Tensor { name: "q4".into(), rows, cols, w: Weight::Q4_0(quantize_q4_0(&w).into()) };
     let mut one4 = vec![0.0f32; rows];
     cpu.gemv_prepared(&t4, &xq, &mut one4);
     let mut fused4 = vec![0.0f32; rows];
@@ -807,9 +807,9 @@ fn batched_prefill_matches_one_token_at_a_time() {
         block[..4].copy_from_slice(&[0x00, 0x20, 0x00, 0x24]);
     }
     let ts = [
-        mk(7, Weight::Q4_0(quantize_q4_0(&q4))),
-        mk(3, Weight::Q8_0(quantize_q8_0(&q8))),
-        mk(5, Weight::Block(DType::Q4K, k)),
+        mk(7, Weight::Q4_0(quantize_q4_0(&q4).into())),
+        mk(3, Weight::Q8_0(quantize_q8_0(&q8).into())),
+        mk(5, Weight::Block(DType::Q4K, k.into())),
     ];
 
     for threads in [1usize, 4] {
@@ -925,6 +925,130 @@ fn unpack_writes_each_tensor_raw_and_decoded() {
     assert_eq!(std::fs::read(decoded.join("w.f32.f32")).unwrap(), f32_bytes);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A GGUF with no tensors whose metadata is `arch` plus the given u32 keys.
+fn gguf_with_u32_keys(arch: &str, keys: &[(&str, u32)]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(b"GGUF");
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes()); // tensors
+    b.extend_from_slice(&(keys.len() as u64 + 1).to_le_bytes()); // kv pairs
+    put_str(&mut b, "general.architecture");
+    b.extend_from_slice(&8u32.to_le_bytes());
+    put_str(&mut b, arch);
+    for (k, v) in keys {
+        put_str(&mut b, k);
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
+/// Parse `keys` as a llama-family config. Returns the config error, if any.
+fn llama_config(n_head: u32, n_head_kv: u32, n_embd: u32) -> Result<(), String> {
+    let g = Gguf::parse(gguf_with_u32_keys(
+        "llama",
+        &[
+            ("llama.block_count", 1),
+            ("llama.attention.head_count", n_head),
+            ("llama.attention.head_count_kv", n_head_kv),
+            ("llama.embedding_length", n_embd),
+        ],
+    ))
+    .expect("metadata-only file parses");
+    crate::model::Config::from_gguf(&g).map(|_| ())
+}
+
+#[test]
+fn a_consistent_attention_shape_is_accepted() {
+    assert!(llama_config(4, 2, 64).is_ok());
+    assert!(llama_config(4, 4, 64).is_ok(), "plain multi-head attention");
+}
+
+#[test]
+fn zero_kv_heads_is_a_config_error_not_an_out_of_bounds_read() {
+    // A KV cache with no heads is empty, and the attention kernel reads it
+    // without bounds checks, so this must be refused before any kernel runs.
+    let err = llama_config(4, 0, 64).expect_err("zero KV heads must be rejected");
+    assert!(err.contains("head_count_kv"), "error should name the key: {err}");
+}
+
+#[test]
+fn kv_heads_must_divide_the_query_heads() {
+    assert!(llama_config(4, 8, 64).is_err(), "more KV heads than query heads");
+    assert!(llama_config(6, 4, 60).is_err(), "6 query heads cannot group onto 4 KV heads");
+}
+
+#[test]
+#[should_panic(expected = "rmsnorm needs")]
+fn rmsnorm_refuses_a_weight_shorter_than_the_hidden_state() {
+    // The kernel reads one weight per hidden value; a short norm tensor would be
+    // read past its end.
+    let cpu = crate::backend::cpu::Cpu::new(1);
+    let x = [1.0f32; 8];
+    let w = [1.0f32; 4];
+    let mut out = [0.0f32; 8];
+    cpu.rmsnorm(&x, &w, &mut out, 1e-5);
+}
+
+/// A tensor record for shape checks, which read only its dimensions.
+fn shaped(rows: usize, cols: usize) -> crate::tensor::Tensor {
+    crate::tensor::Tensor {
+        name: String::new(),
+        rows,
+        cols,
+        w: crate::tensor::Weight::F32(Vec::new()),
+    }
+}
+
+#[test]
+fn a_projection_that_disagrees_with_the_header_is_rejected() {
+    // Width 64, 4 query heads of 16, 2 KV heads: q is 64x64, k and v are 32x64,
+    // and the default feed-forward width is 4x the width.
+    let g = Gguf::parse(gguf_with_u32_keys(
+        "llama",
+        &[
+            ("llama.block_count", 1),
+            ("llama.attention.head_count", 4),
+            ("llama.attention.head_count_kv", 2),
+            ("llama.embedding_length", 64),
+        ],
+    ))
+    .expect("metadata parses");
+    let cfg = crate::model::Config::from_gguf(&g).expect("config");
+    let mut t = std::collections::HashMap::new();
+    for (name, rows, cols) in [
+        ("token_embd.weight", 100, 64),
+        ("output_norm.weight", 1, 64),
+        ("blk.0.attn_norm.weight", 1, 64),
+        ("blk.0.attn_q.weight", 64, 64),
+        ("blk.0.attn_k.weight", 32, 64),
+        ("blk.0.attn_v.weight", 32, 64),
+        ("blk.0.attn_output.weight", 64, 64),
+        ("blk.0.ffn_norm.weight", 1, 64),
+        ("blk.0.ffn_gate.weight", 256, 64),
+        ("blk.0.ffn_up.weight", 256, 64),
+        ("blk.0.ffn_down.weight", 64, 256),
+    ] {
+        t.insert(name.to_string(), shaped(rows, cols));
+    }
+    assert!(crate::model::check_shapes(&cfg, &t).is_ok(), "a consistent model must pass");
+
+    // A K projection as wide as the query heads disagrees with the two KV heads.
+    t.insert("blk.0.attn_k.weight".to_string(), shaped(64, 64));
+    let err = crate::model::check_shapes(&cfg, &t).expect_err("a wrong K shape must be rejected");
+    assert!(err.contains("blk.0.attn_k.weight"), "error should name the tensor: {err}");
+}
+
+#[test]
+fn a_tensor_view_shares_the_file_image_instead_of_copying_it() {
+    // Loading used to copy every tensor out of the file buffer, which doubled
+    // the peak memory of a load. A view must point into the one image.
+    let image = std::sync::Arc::new((0u8..64).collect::<Vec<u8>>());
+    let view = crate::tensor::Bytes::view(&image, 16, 8);
+    assert_eq!(&view[..], &(16u8..24).collect::<Vec<u8>>()[..]);
+    assert_eq!(std::sync::Arc::strong_count(&image), 2, "the view holds the image, not a copy");
 }
 
 #[test]

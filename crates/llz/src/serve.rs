@@ -671,7 +671,7 @@ mod tests {
     fn tiny_runner() -> (Runner, Tokenizer) {
         let model = Model::load(TINY, 1).expect("tiny fixture loads");
         let tok = model.tok.clone();
-        (Runner::new(model, 128), tok)
+        (Runner::new(model, 128).expect("tiny runner builds"), tok)
     }
 
     fn cfg(chat: Option<ChatTemplate>, key: Option<&str>) -> ServeConfig {
