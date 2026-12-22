@@ -2,7 +2,6 @@
   <img src="LLama.X-.png" alt="LLama.X-" width="420">
 </p>
 
-# LLama.X-
 
 A GGUF inference runtime for local CPUs: **Rust** runs the graph, **Zig** runs the
 hot loops, **Goose** compiles the execution plan, and **C** is allowed only at the ABI
