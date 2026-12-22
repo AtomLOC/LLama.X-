@@ -58,8 +58,17 @@ impl ChatTemplate {
         }
     }
 
-    /// The text that closes an assistant turn; generation stops on it.
-    fn turn_end(self) -> &'static str {
+    /// The text that closes an assistant turn, with the newline the template puts
+    /// after it. A conversation that continues past a turn writes this first.
+    pub(crate) fn closing(self) -> &'static str {
+        match self {
+            ChatTemplate::ChatMl => "<|im_end|>\n",
+            ChatTemplate::Llama3 => "<|eot_id|>",
+        }
+    }
+
+    /// The token that closes an assistant turn; generation stops on it.
+    pub(crate) fn turn_end(self) -> &'static str {
         match self {
             ChatTemplate::ChatMl => "<|im_end|>",
             ChatTemplate::Llama3 => "<|eot_id|>",
@@ -298,7 +307,7 @@ fn parse_messages(body: &Json) -> Result<Vec<(String, String)>, ApiError> {
 }
 
 /// The token a turn-end marker encodes to, if it is exactly one token.
-fn single_token(tok: &Tokenizer, text: &str) -> Option<u32> {
+pub(crate) fn single_token(tok: &Tokenizer, text: &str) -> Option<u32> {
     let mut ids = Vec::new();
     tok.encode(text, &mut ids);
     ids.retain(|&t| t != tok.bos);

@@ -1,5 +1,6 @@
 //! `llz` - Llama.Zig command line.
 
+mod agents;
 mod backend;
 mod bench;
 mod gguf;
@@ -21,8 +22,9 @@ mod tests;
 
 use backend::Devices;
 use json::{arr, num, obj, s, Json};
-use model::{GenParams, Model, Runner};
+use model::{effective_ctx, GenParams, Model, Runner};
 use std::io::Write;
+use std::sync::Arc;
 use std::time::Instant;
 
 const USAGE: &str = "\
@@ -80,6 +82,22 @@ RUN OPTIONS:
       --kv-keep-k <err>     that threshold for K rows only (default 0.09)
       --kv-keep-v <err>     that threshold for V rows only (default 0.12)
       --no-stream           print only the final text
+      --multi-agent <N>     N agents (2 to 16) share one copy of the model and
+                            take turns on the task; agent 1 leads
+      --agent-rounds <R>    rounds of work after the plan (default 2)
+      --agent-tokens <N>    tokens per agent message (default 128)
+
+MULTI-AGENT (--multi-agent N)
+  Agent 1 leads. It splits the task and writes an \"Agent K: ...\" line of
+  directions for each other agent. Agents 2..N carry them out and report back;
+  the lead directs the next round, and after the last one it writes the answer,
+  which streams to stdout. Every agent keeps its own conversation over the same
+  weights. Turns are user messages in the model's chat template when it has one;
+  Qwen3 thinking is switched off for them, so --agent-tokens is spent on the
+  work. Their state may take at most 700 MB beyond the model, so --ctx sets
+  each agent's size: lower it, or add --kv-iquf, if a run is refused for memory.
+  Example:
+    llz run m.gguf -p 'question' --multi-agent 3 --ctx 1024 -n 256
 
 CHAINING (Reason > Reason > Output, and longer)
   Passing any of --reasoner, --output-model, --reasoner-template,
@@ -501,6 +519,9 @@ fn cmd_run(args: &[String]) -> i32 {
         "--output-template",
         "--chain",
         "--draft",
+        "--multi-agent",
+        "--agent-rounds",
+        "--agent-tokens",
     ];
     let rest = positional(args, &with_value);
     let reasoner_path = flag(args, "--reasoner").map(|s| s.to_string());
@@ -522,6 +543,10 @@ fn cmd_run(args: &[String]) -> i32 {
         eprintln!("       llz run <model.gguf> -p \"prompt\" --chain <template>");
         return 2;
     };
+
+    if let Some(count) = flag(args, "--multi-agent") {
+        return cmd_run_agents(args, &path, count);
+    }
 
     // Any staging flag means the chain path, which is also where a template is
     // checked: a template passed to the single-pass path would be dropped
@@ -893,6 +918,163 @@ fn cmd_run_chain(args: &[String], path: &str) -> i32 {
     0
 }
 
+/// The execution plan the flags name: `--plan` when given, with `--device` over it.
+fn plan_from_args(args: &[String]) -> Result<backend::Plan, String> {
+    let mut plan = backend::Plan::fallback(0, "cpu");
+    if let Some(pp) = flag(args, "--plan") {
+        let txt = std::fs::read_to_string(pp).map_err(|e| format!("cannot read plan {pp}: {e}"))?;
+        plan = backend::Plan::from_json(&txt, pp).map_err(|e| format!("bad plan {pp}: {e}"))?;
+    }
+    if let Some(d) = flag(args, "--device") {
+        plan.device = d.to_string();
+    }
+    Ok(plan)
+}
+
+/// `llz run --multi-agent N`: N agents over one copy of the weights, taking turns
+/// on the task. The flow and its limits are in agents.rs.
+fn cmd_run_agents(args: &[String], path: &str, count: &str) -> i32 {
+    let staging = ["--chain", "--reasoner", "--output-model", "--reasoner-template", "--output-template", "--draft"];
+    if let Some(f) = args.iter().find(|a| staging.contains(&a.as_str())) {
+        eprintln!("error: --multi-agent cannot be combined with {f}");
+        return 2;
+    }
+    let Ok(n_agents) = count.parse::<usize>() else {
+        eprintln!("error: --multi-agent takes a number of agents, 2 to {}", agents::MAX_AGENTS);
+        return 2;
+    };
+    let shape = agents::Shape {
+        agents: n_agents,
+        rounds: parse_usize(args, "--agent-rounds", 2),
+        agent_tokens: parse_usize(args, "--agent-tokens", 128),
+        answer_tokens: parse_usize(args, "-n", parse_usize(args, "--tokens", 64)),
+    };
+    if let Err(e) = shape.validate() {
+        eprintln!("error: {e}");
+        return 2;
+    }
+    let task = flag(args, "-p").or_else(|| flag(args, "--prompt")).unwrap_or("Once upon a time,");
+    let plan = match plan_from_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let threads = parse_usize(args, "--threads", plan.threads);
+    let n_ctx = parse_usize(args, "--ctx", 2048);
+    let kv_iquf = has(args, "--kv-iquf");
+
+    // The weights are read once. Each agent is a runner over them, with its own state.
+    let mut model = match Model::load(path, threads) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    model.cpu.quf_base_only = has(args, "--quf-base");
+    model.kv_quant = kv_iquf;
+    let (kk, kv) = keep_flags(args);
+    if let Some(k) = kk {
+        model.kv_keep_k = k;
+    }
+    if let Some(v) = kv {
+        model.kv_keep_v = v;
+    }
+    // Both checks run before any agent state is built. The weights are already loaded here.
+    let extra = match agents::check_budget(&model.cfg, model.cpu.threads(), n_ctx, n_agents, kv_iquf) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let ctx = effective_ctx(&model.cfg, n_ctx);
+    // A model with a known chat template is talked to in it; any other gets raw text.
+    // Thinking is switched off when the template has the switch, as Qwen3's does.
+    let dialect = serve::ChatTemplate::detect(model.chat_template.as_deref()).map(|template| agents::Dialect {
+        template,
+        no_thinking: model.chat_template.as_deref().is_some_and(|t| t.contains("enable_thinking")),
+    });
+    if let Err(e) = agents::check_context(&model.tok, dialect, task, &shape, ctx) {
+        eprintln!("error: {e}");
+        return 2;
+    }
+
+    let model = Arc::new(model);
+    let mut runners: Vec<Runner> = (0..n_agents)
+        .map(|_| {
+            let mut r = Runner::new_shared(Arc::clone(&model), n_ctx);
+            r.set_plan(plan.clone());
+            r
+        })
+        .collect();
+    let turns = match dialect {
+        Some(d) if d.no_thinking => "chat-template turns, thinking off",
+        Some(_) => "chat-template turns",
+        None => "raw-text turns (no chat template)",
+    };
+    eprintln!(
+        "llz: {n_agents} agents over one copy of {path} | {} round(s) | ctx {ctx} each | +{:.0} MB agent state (budget {:.0} MB) | {turns}",
+        shape.rounds,
+        extra as f64 / 1e6,
+        agents::AGENT_BUDGET_BYTES as f64 / 1e6
+    );
+    let quiet = has(args, "--no-stream");
+    let params = GenParams {
+        max_tokens: shape.answer_tokens,
+        temp: parse_f32(args, "--temp", 0.8),
+        top_k: parse_usize(args, "--top-k", 40),
+        top_p: parse_f32(args, "--top-p", 0.95),
+        repeat_penalty: parse_f32(args, "--repeat-penalty", 1.1),
+        seed: parse_usize(args, "--seed", 1234) as u64,
+    };
+    let result = agents::run(&mut runners, &model.tok, task, &shape, &params, dialect, &mut |ev| {
+        show_agent_event(ev, n_agents, quiet)
+    });
+    let answer = match result {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    if quiet {
+        println!("{answer}");
+    } else {
+        println!();
+    }
+    0
+}
+
+/// Shows one agent event: progress on stderr, and the answer's text on stdout.
+fn show_agent_event(ev: agents::Event, n_agents: usize, quiet: bool) {
+    use agents::{Event, Phase};
+    match ev {
+        Event::Start { agent, phase, prompt_tokens } => {
+            eprintln!("llz: agent {}/{n_agents} | {} | {prompt_tokens} prompt tokens", agent + 1, phase.label());
+        }
+        Event::Piece { phase, text } => {
+            if !quiet {
+                echo_piece(if phase == Phase::Answer { Echo::Stdout } else { Echo::Stderr }, text);
+            }
+        }
+        Event::Done { agent, phase, stats } => {
+            if !quiet && phase != Phase::Answer {
+                eprintln!();
+            }
+            eprintln!(
+                "llz: agent {}/{n_agents} | {} done | prefill {:.1} tok/s | decode {:.2} tok/s",
+                agent + 1,
+                phase.label(),
+                stats.prefill_tps(),
+                stats.decode_tps()
+            );
+        }
+    }
+}
+
 /// `llz serve`: an OpenAI-compatible endpoint over one model. The threat model is in serve.rs.
 fn cmd_serve(args: &[String]) -> i32 {
     let with_value = [
@@ -971,14 +1153,7 @@ fn cmd_serve(args: &[String]) -> i32 {
 
 /// Load one model with the run's plan, thread count and KV-cache settings.
 fn load_runner(args: &[String], path: &str) -> Result<Runner, String> {
-    let mut plan = backend::Plan::fallback(0, "cpu");
-    if let Some(pp) = flag(args, "--plan") {
-        let txt = std::fs::read_to_string(pp).map_err(|e| format!("cannot read plan {pp}: {e}"))?;
-        plan = backend::Plan::from_json(&txt, pp).map_err(|e| format!("bad plan {pp}: {e}"))?;
-    }
-    if let Some(d) = flag(args, "--device") {
-        plan.device = d.to_string();
-    }
+    let plan = plan_from_args(args)?;
     let threads = parse_usize(args, "--threads", plan.threads);
     let n_ctx = parse_usize(args, "--ctx", 2048);
     let mut model = Model::load(path, threads)?;

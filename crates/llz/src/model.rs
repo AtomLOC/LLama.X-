@@ -8,6 +8,7 @@ use crate::quf::{BASE_SUFFIX, RES_SUFFIX};
 use crate::tensor::{Quf, Tensor, Weight};
 use crate::tokenizer::Tokenizer;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 pub struct Config {
@@ -188,6 +189,8 @@ pub struct Model {
     /// Same for V rows. They quantize far better than K (at 0.10 only 28% still
     /// needed a residual), so they tolerate a higher threshold.
     pub kv_keep_v: f32,
+    /// The GGUF's `tokenizer.chat_template`, when it has one.
+    pub chat_template: Option<String>,
     pub cpu: Cpu,
 }
 
@@ -332,6 +335,7 @@ impl Model {
             kv_quant: false,
             kv_keep_k: 0.09,
             kv_keep_v: 0.12,
+            chat_template: g.get("tokenizer.chat_template").and_then(|v| v.as_str()).map(str::to_string),
         })
     }
 
@@ -568,7 +572,9 @@ impl KvIquf {
 const BATCH: usize = 32;
 
 pub struct Runner {
-    pub model: Model,
+    /// Shared with the other runners of a multi-agent run, so their weights are
+    /// one copy. A runner never mutates it.
+    pub model: Arc<Model>,
     pub plan: crate::backend::Plan,
     pub n_ctx: usize,
     pub pos: usize,
@@ -690,8 +696,50 @@ impl Default for GenParams {
     }
 }
 
+/// The context a runner over `cfg` gets for a request of `n_ctx` tokens.
+pub fn effective_ctx(cfg: &Config, n_ctx: usize) -> usize {
+    n_ctx.min(cfg.n_ctx_train.max(64))
+}
+
+/// Bytes one more `Runner` adds over the weights it shares: its KV cache, rope
+/// tables and scratch. The sums follow the allocations in `Runner::new_shared`,
+/// and a test holds them to it. The quantized cache is counted at its worst case,
+/// every residual kept, so a budget checked against this holds whatever the
+/// residual policy decides at run time.
+pub fn runner_bytes(cfg: &Config, threads: usize, n_ctx: usize, kv_iquf: bool) -> usize {
+    let n_ctx = effective_ctx(cfg, n_ctx);
+    let kv_stride = cfg.n_head_kv * cfg.head_dim;
+    let rows = 2 * cfg.kv_slots * n_ctx;
+    let kv = if kv_iquf {
+        let base = DType::Q4_0.row_bytes(kv_stride);
+        let res = DType::Q2_0.row_bytes(kv_stride);
+        // Base row, residual row and a u32 arena slot per row, plus each cache's
+        // scratch row for the policy check.
+        rows * (base + res + 4) + 2 * cfg.kv_slots * (res + kv_stride * 4)
+    } else {
+        rows * kv_stride * 4
+    };
+    let half = cfg.head_dim / 2;
+    let rope = 2 * n_ctx * half * 4;
+    let scores = n_ctx * threads.max(1) * 4;
+    let q8 = cfg.n_embd.max(cfg.n_ff).max(cfg.n_head * cfg.head_dim) / 32 * 34 + 64;
+    let floats = 4 * cfg.n_embd
+        + 2 * cfg.n_head * cfg.head_dim
+        + 2 * cfg.n_head_kv * cfg.head_dim
+        + 3 * cfg.n_ff
+        + cfg.vocab;
+    kv + rope + scores + q8 + floats * 4
+}
+
 impl Runner {
     pub fn new(model: Model, n_ctx: usize) -> Runner {
+        Runner::new_shared(Arc::new(model), n_ctx)
+    }
+
+    /// A runner over weights that other runners also hold. It has its own KV
+    /// cache, position and scratch, so several can keep separate conversations
+    /// over one copy of the weights. What each one costs is `runner_bytes`.
+    pub fn new_shared(model: Arc<Model>, n_ctx: usize) -> Runner {
         // KV rows are per application of a block, not per stored block: a looped
         // model's repeated block attends over its own history each time round.
         let n_layer = model.cfg.kv_slots;
@@ -702,7 +750,7 @@ impl Runner {
         let vocab = model.cfg.vocab;
         let head_dim = model.cfg.head_dim;
         let kv_stride = n_kv * head_dim;
-        let n_ctx = n_ctx.min(model.cfg.n_ctx_train.max(64));
+        let n_ctx = effective_ctx(&model.cfg, n_ctx);
         let kv_len = n_ctx * kv_stride;
         let s = Scratch {
             x: vec![0.0; n_embd],
@@ -933,7 +981,7 @@ impl Runner {
             }
         };
         {
-            let Model { tensors, cpu, cfg, .. } = &self.model;
+            let Model { tensors, cpu, cfg, .. } = &*self.model;
             let s = &mut self.s;
             let get = |name: &str| -> &Tensor {
                 tensors
@@ -1098,7 +1146,7 @@ impl Runner {
         let fused_swiglu = self.plan.fused_swiglu;
         // Scoped so the immutable borrow of the tensors ends before sampling.
         {
-            let Model { tensors, cpu, cfg, .. } = &self.model;
+            let Model { tensors, cpu, cfg, .. } = &*self.model;
             let s = &mut self.s;
             let get = |name: &str| -> &Tensor {
                 tensors
@@ -1296,9 +1344,24 @@ impl Runner {
         &mut self,
         prompt: &[u32],
         params: &GenParams,
+        stop: impl FnMut(u32) -> bool,
+        on_token: impl FnMut(u32),
+    ) -> (Vec<u32>, Stats) {
+        self.reset();
+        self.continue_until(prompt, params, stop, on_token)
+    }
+
+    /// `generate_until` without the reset. `prompt` is appended after the tokens
+    /// the cache already holds, so one conversation can run over several calls.
+    /// The caller keeps the whole prompt inside the context.
+    pub fn continue_until(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
         mut stop: impl FnMut(u32) -> bool,
         mut on_token: impl FnMut(u32),
     ) -> (Vec<u32>, Stats) {
+        assert!(self.pos + prompt.len() <= self.n_ctx, "context of {} tokens exhausted", self.n_ctx);
         let mut stats = Stats::default();
         let mut sampler = crate::sampler::Sampler::new(
             params.temp,
@@ -1307,7 +1370,6 @@ impl Runner {
             params.repeat_penalty,
             params.seed,
         );
-        self.reset();
         let t0 = Instant::now();
         if prompt.is_empty() {
             return (Vec::new(), stats);
@@ -1562,4 +1624,48 @@ fn prompt_lookup(hist: &[u32]) -> Option<u32> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod footprint_tests {
+    use super::*;
+
+    const TINY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/tiny-q4_0-quf12r.quf");
+
+    /// Bytes a runner's own f32 vectors hold, outside the quantized cache.
+    fn held_f32(r: &Runner) -> usize {
+        let f = |v: &[f32]| v.len() * 4;
+        let caches: usize = r.kv_k.iter().chain(r.kv_v.iter()).map(|v| f(v)).sum();
+        let s = &r.s;
+        let scratch: usize = [
+            &s.x, &s.xn, &s.q, &s.k, &s.v, &s.attn, &s.proj, &s.gate, &s.up, &s.ff, &s.logits, &s.scores, &s.tok_emb,
+        ]
+        .iter()
+        .map(|v| f(v))
+        .sum();
+        caches + scratch + s.q8.len() + f(&r.rope_cos) + f(&r.rope_sin)
+    }
+
+    #[test]
+    fn runner_bytes_counts_exactly_the_f32_state_a_runner_allocates() {
+        let model = Model::load(TINY, 1).expect("tiny fixture loads");
+        let predicted = runner_bytes(&model.cfg, model.cpu.threads(), 128, false);
+        let r = Runner::new(model, 128);
+        assert_eq!(held_f32(&r), predicted);
+    }
+
+    #[test]
+    fn the_quantized_bound_covers_every_byte_a_quantized_runner_holds() {
+        let mut model = Model::load(TINY, 1).expect("tiny fixture loads");
+        model.kv_quant = true;
+        let bound = runner_bytes(&model.cfg, model.cpu.threads(), 128, true);
+        let r = Runner::new(model, 128);
+        let quant: usize = r
+            .kvq_k
+            .iter()
+            .chain(r.kvq_v.iter())
+            .map(|c| c.base.len() + c.res_at.len() * 4 + c.scratch_res.len() + c.scratch.len() * 4)
+            .sum();
+        assert!(held_f32(&r) + quant <= bound, "held {} over the bound {bound}", held_f32(&r) + quant);
+    }
 }
