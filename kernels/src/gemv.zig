@@ -17,14 +17,14 @@ const I8V32 = @Vector(32, i8);
 const I16V16 = @Vector(16, i16);
 const I32V8 = @Vector(8, i32);
 
-inline fn f16At(p: [*]const u8) f32 {
+pub inline fn f16At(p: [*]const u8) f32 {
     return @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, p[0..2], .little))));
 }
 
 /// `vpmaddubsw`: unsigned bytes times signed bytes, adjacent pairs summed into
 /// i16. This is the instruction that does four multiplies per lane op; without
 /// it the dot widens to i16 and needs `vpmullw` plus extra converts.
-inline fn maddubs(a: U8V32, b: I8V32) I16V16 {
+pub inline fn maddubs(a: U8V32, b: I8V32) I16V16 {
     if (comptime !have_avx2) return @as(I16V16, @intCast(a)) * 0; // placeholder, unused
     var out: I16V16 = undefined;
     asm ("vpmaddubsw %[b], %[a], %[o]"
@@ -40,7 +40,7 @@ inline fn maddubs(a: U8V32, b: I8V32) I16V16 {
 /// for `vpmaddubsw`, and applied to the activations with the weights as the
 /// sign source it folds `sign(w)` in. One instruction replaces the sign split
 /// that four widening casts were doing.
-inline fn signb(a: I8V32, b: I8V32) I8V32 {
+pub inline fn signb(a: I8V32, b: I8V32) I8V32 {
     if (comptime !have_avx2) return a;
     var out: I8V32 = undefined;
     asm ("vpsignb %[b], %[a], %[o]"
@@ -51,8 +51,25 @@ inline fn signb(a: I8V32, b: I8V32) I8V32 {
     return out;
 }
 
+/// `vpshufb`: each byte of `idx` selects a byte of `tbl` from its own 128-bit
+/// half, by the index's low four bits, or yields zero when its high bit is set.
+pub inline fn pshufb(tbl: U8V32, idx: U8V32) U8V32 {
+    if (comptime !have_avx2) {
+        var out: U8V32 = undefined;
+        for (0..32) |i| out[i] = if ((idx[i] & 0x80) != 0) 0 else tbl[(i & 0x10) | @as(usize, idx[i] & 0x0F)];
+        return out;
+    }
+    var out: U8V32 = undefined;
+    asm ("vpshufb %[idx], %[tbl], %[o]"
+        : [o] "=v" (out),
+        : [tbl] "v" (tbl),
+          [idx] "v" (idx),
+    );
+    return out;
+}
+
 /// `vpmaddwd`: adjacent i16 pairs multiplied and summed into i32.
-inline fn maddwd(a: I16V16, b: I16V16) I32V8 {
+pub inline fn maddwd(a: I16V16, b: I16V16) I32V8 {
     if (comptime !have_avx2) return @as(I32V8, @intCast(a)) * 0;
     var out: I32V8 = undefined;
     asm ("vpmaddwd %[b], %[a], %[o]"
@@ -63,12 +80,12 @@ inline fn maddwd(a: I16V16, b: I16V16) I32V8 {
     return out;
 }
 
-inline fn ones() I16V16 {
+pub inline fn ones() I16V16 {
     return @splat(1);
 }
 
 /// The 32 quantized activations of one Q8_0 block.
-inline fn xVec(xp: [*]const u8) I8V32 {
+pub inline fn xVec(xp: [*]const u8) I8V32 {
     return @as(*align(1) const [32]i8, @ptrCast(xp + 2)).*;
 }
 
@@ -433,6 +450,34 @@ pub fn gemvF16(w: [*]const u8, x: [*]const f32, y: [*]f32, n_out: usize, k: usiz
         while (i < k) : (i += 1) {
             const h: f16 = @bitCast(std.mem.readInt(u16, wrow[i * 2 ..][0..2], .little));
             sum += @as(f32, @floatCast(h)) * x[i];
+        }
+        y[row] = sum;
+    }
+}
+
+/// BF16 weights: the top sixteen bits of an f32, so widening a lane is one shift.
+/// Eight lanes at a time, like `gemvF16`; the result is exact per weight.
+pub fn gemvBf16(w: [*]const u8, x: [*]const f32, y: [*]f32, n_out: usize, k: usize) void {
+    const lanes = 8;
+    const nb = k / lanes;
+    var row: usize = 0;
+    while (row < n_out) : (row += 1) {
+        const wrow = w + row * k * 2;
+        var acc: @Vector(lanes, f32) = @splat(0.0);
+        var b: usize = 0;
+        while (b < nb) : (b += 1) {
+            var h: [lanes]u16 = undefined;
+            @memcpy(std.mem.asBytes(&h), wrow[b * lanes * 2 ..][0 .. lanes * 2]);
+            const hv: @Vector(lanes, u32) = h;
+            const wv: @Vector(lanes, f32) = @bitCast(hv << @as(@Vector(lanes, u5), @splat(16)));
+            const xv: @Vector(lanes, f32) = x[b * lanes ..][0..lanes].*;
+            acc = @mulAdd(@Vector(lanes, f32), wv, xv, acc);
+        }
+        var sum: f32 = @reduce(.Add, acc);
+        var i = nb * lanes;
+        while (i < k) : (i += 1) {
+            const h = std.mem.readInt(u16, wrow[i * 2 ..][0..2], .little);
+            sum += @as(f32, @bitCast(@as(u32, h) << 16)) * x[i];
         }
         y[row] = sum;
     }

@@ -6,6 +6,8 @@ const std = @import("std");
 const quant = @import("quant.zig");
 const gemv = @import("gemv.zig");
 const kquant = @import("kquant.zig");
+const legacy = @import("legacy.zig");
+const intq = @import("intq.zig");
 const ops = @import("ops.zig");
 
 pub const BLOCK = quant.BLOCK;
@@ -15,7 +17,7 @@ pub const Q2_0_BYTES = quant.Q2_0_BYTES;
 pub const Q3_0_BYTES = quant.Q3_0_BYTES;
 
 export fn llz_kernel_version() callconv(.c) u32 {
-    return 4; // 4: batched llz_gemm
+    return 6; // 6: integer-valued block GEMV (IQ4_NL, IQ4_XS, MXFP4, Q8_K, TQ1_0, TQ2_0)
 }
 
 export fn llz_kernel_block() callconv(.c) u32 {
@@ -181,6 +183,35 @@ export fn llz_gemv_f32(w: [*]const f32, x: [*]const f32, y: [*]f32, n_out: usize
 
 export fn llz_gemv_f16(w: [*]const u8, x: [*]const f32, y: [*]f32, n_out: usize, k: usize) callconv(.c) void {
     gemv.gemvF16(w, x, y, n_out, k);
+}
+
+export fn llz_gemv_bf16(w: [*]const u8, x: [*]const f32, y: [*]f32, n_out: usize, k: usize) callconv(.c) void {
+    gemv.gemvBf16(w, x, y, n_out, k);
+}
+
+/// Integer-valued blocks against one Q8_0 activation vector: Q8_K (15), IQ4_NL (20),
+/// IQ4_XS (23), TQ1_0 (34), TQ2_0 (35) and MXFP4 (39). Any other `qtype` writes nothing.
+export fn llz_gemv_intq(w: [*]const u8, xq8: [*]const u8, y: [*]f32, n_out: usize, k: usize, qtype: u32) callconv(.c) void {
+    switch (qtype) {
+        15 => intq.matVec(.q8_k, w, xq8, y, n_out, k),
+        20 => intq.matVec(.iq4_nl, w, xq8, y, n_out, k),
+        23 => intq.matVec(.iq4_xs, w, xq8, y, n_out, k),
+        34 => intq.matVec(.tq1_0, w, xq8, y, n_out, k),
+        35 => intq.matVec(.tq2_0, w, xq8, y, n_out, k),
+        39 => intq.matVec(.mxfp4, w, xq8, y, n_out, k),
+        else => {},
+    }
+}
+
+/// Q4_1 (3), Q5_0 (6) or Q5_1 (7) weights against one Q8_0 activation vector.
+/// Any other `qtype` writes nothing.
+export fn llz_gemv_legacy(w: [*]const u8, xq8: [*]const u8, y: [*]f32, n_out: usize, k: usize, qtype: u32) callconv(.c) void {
+    switch (qtype) {
+        3 => legacy.matVec(.q4_1, w, xq8, y, n_out, k),
+        6 => legacy.matVec(.q5_0, w, xq8, y, n_out, k),
+        7 => legacy.matVec(.q5_1, w, xq8, y, n_out, k),
+        else => {},
+    }
 }
 
 export fn llz_rmsnorm(x: [*]const f32, w: [*]const f32, out: [*]f32, n: usize, eps: f32) callconv(.c) void {
@@ -428,5 +459,8 @@ test "softmax sums to one" {
 }
 
 test {
+    _ = gemv;
     _ = kquant;
+    _ = legacy;
+    _ = intq;
 }

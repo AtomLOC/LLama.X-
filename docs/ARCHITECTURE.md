@@ -77,6 +77,20 @@ common scale, so the weight scales multiply in integers and each row needs one
 float update per 256 weights. That rescaling rounds the activations a second
 time, so results differ slightly from a float evaluation of the same weights.
 
+## Other block formats
+
+`kernels/src/legacy.zig` runs Q4_1, Q5_0 and Q5_1. Their blocks hold 32 weights
+with a 4- or 5-bit code and a scale; Q4_1 and Q5_1 also store a minimum. The
+formats whose codes are integers, Q8_K, IQ4_NL, IQ4_XS, MXFP4, TQ1_0 and TQ2_0,
+run in `kernels/src/intq.zig`. IQ4_NL, IQ4_XS and MXFP4 map their 4-bit codes
+through a 16-entry table with a byte shuffle, and the ternary formats decode base-3
+digits. `intq.zig` uses the integer dot helpers in `gemv.zig` and is tested against
+a straight-line decoder that follows llama.cpp's order.
+
+`crates/llz/src/blocks.rs` holds the Rust decoders for these formats. `kquant.rs`
+uses them as the reference the Zig kernels are checked against. The IQ1, IQ2 and
+IQ3 families have no Zig kernel yet and multiply in scalar Rust.
+
 ## Tokenizer
 
 A `gpt2`-type file is split into words by the pattern its `tokenizer.ggml.pre`

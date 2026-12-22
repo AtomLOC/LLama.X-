@@ -42,6 +42,12 @@ DEQ(iq1_s, block_iq1_s, dequantize_row_iq1_s)
 DEQ(iq1_m, block_iq1_m, dequantize_row_iq1_m)
 DEQ(iq4_nl, block_iq4_nl, dequantize_row_iq4_nl)
 DEQ(iq4_xs, block_iq4_xs, dequantize_row_iq4_xs)
+DEQ(q4_1, block_q4_1, dequantize_row_q4_1)
+DEQ(q5_0, block_q5_0, dequantize_row_q5_0)
+DEQ(q5_1, block_q5_1, dequantize_row_q5_1)
+DEQ(mxfp4, block_mxfp4, dequantize_row_mxfp4)
+DEQ(tq1_0, block_tq1_0, dequantize_row_tq1_0)
+DEQ(tq2_0, block_tq2_0, dequantize_row_tq2_0)
 
 typedef struct { const char *name; void (*fn)(const void *, float *, int64_t); size_t bytes; int blck; } entry;
 #define E(name, blck) { #name, w_##name, sz_##name, blck }
@@ -49,6 +55,7 @@ static const entry table[] = {
     E(q2_K, QK_K), E(q3_K, QK_K), E(q4_K, QK_K), E(q5_K, QK_K), E(q6_K, QK_K), E(q8_K, QK_K),
     E(iq2_xxs, QK_K), E(iq2_xs, QK_K), E(iq2_s, QK_K), E(iq3_xxs, QK_K), E(iq3_s, QK_K),
     E(iq1_s, QK_K), E(iq1_m, QK_K), E(iq4_nl, QK4_NL), E(iq4_xs, QK_K),
+    E(q4_1, QK4_1), E(q5_0, QK5_0), E(q5_1, QK5_1), E(mxfp4, QK_MXFP4), E(tq1_0, QK_K), E(tq2_0, QK_K),
 };
 
 /* Same generator as the Rust side: xorshift32, one byte per draw (top 8 bits). */

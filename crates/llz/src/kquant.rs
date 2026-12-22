@@ -1,16 +1,20 @@
 //! K-quants and the dispatch for every block format decoded outside the Zig
-//! kernels: Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K, and the IQ family (in `iq.rs`).
+//! kernels: Q2_K..Q6_K, Q8_K, the IQ family (in `iq.rs`), the legacy Q4_1/Q5_0/
+//! Q5_1 (their GEMV is in Zig), and MXFP4 and TQ1_0/TQ2_0 (in `blocks.rs`).
 //!
-//! Each super-block covers 256 values (IQ4_NL covers 32). The decoders follow
-//! llama.cpp's `dequantize_row_*` functions operation for operation, so a GGUF
-//! written by llama.cpp decodes to the same bits here. `tests` checks that
-//! against llama.cpp's own code.
+//! Each block covers 256 values, except IQ4_NL and the 32-value legacy and MXFP4
+//! blocks. The decoders follow llama.cpp's `dequantize_row_*` functions operation
+//! for operation, so a GGUF written by llama.cpp decodes to the same bits here.
+//! `tests` checks that against llama.cpp's own code.
 //!
 //! The GEMV multiplies these weights against Q8_0 activations, the same
-//! activation format the Q4_0 and Q8_0 kernels take. It runs in Rust rather
-//! than in the Zig kernels, so it is correct and parallel through the pool but
-//! not yet SIMD-tuned.
+//! activation format the Q4_0 and Q8_0 kernels take. The IQ1, IQ2 and IQ3
+//! families run it here, in scalar code, parallel through the pool but not yet
+//! SIMD-tuned. The integer-valued formats (IQ4_NL, IQ4_XS, MXFP4, Q8_K, TQ1_0,
+//! TQ2_0) run in the Zig integer kernel; `gemv` stays as the reference they are
+//! tested against.
 
+use crate::blocks;
 use crate::gguf::DType;
 use crate::iq;
 use crate::tensor::f16_to_f32;
@@ -20,26 +24,9 @@ pub const QK_K: usize = 256;
 /// Bytes per 32-value Q8_0 block of the activation vector.
 const Q8_BLOCK: usize = 34;
 
-/// Whether this module decodes `dtype` (every K-quant and IQ format).
+/// Whether this module decodes `dtype`.
 pub fn handles(dtype: DType) -> bool {
-    matches!(
-        dtype,
-        DType::Q2K
-            | DType::Q3K
-            | DType::Q4K
-            | DType::Q5K
-            | DType::Q6K
-            | DType::Q8K
-            | DType::IQ2XXS
-            | DType::IQ2XS
-            | DType::IQ2S
-            | DType::IQ3XXS
-            | DType::IQ3S
-            | DType::IQ1S
-            | DType::IQ1M
-            | DType::IQ4NL
-            | DType::IQ4XS
-    )
+    dtype.is_k() || dtype.is_legacy() || dtype.decoded_in_rust()
 }
 
 /// The 6-bit (scale, min) pair of sub-block `j` (0..8) from the 12 packed
@@ -227,7 +214,10 @@ pub fn dequant_block(dtype: DType, b: &[u8], out: &mut [f32]) {
         DType::IQ1M => iq::dequant_iq1_m(b, out),
         DType::IQ4NL => iq::dequant_iq4_nl(b, out),
         DType::IQ4XS => iq::dequant_iq4_xs(b, out),
-        other => panic!("dequant_block: {} is not a K or IQ quant", other.name()),
+        DType::Q4_1 | DType::Q5_0 | DType::Q5_1 | DType::Mxfp4 | DType::Tq1_0 | DType::Tq2_0 => {
+            blocks::dequant_block(dtype, b, out)
+        }
+        other => panic!("dequant_block: {} is not a block format this module decodes", other.name()),
     }
 }
 
@@ -291,6 +281,63 @@ pub unsafe fn gemv(dtype: DType, w: usize, xq8: usize, y: usize, rows: usize, k:
         }
         *out = acc;
     }
+}
+
+/// Deterministic pseudo-random bytes from the xorshift generator that
+/// tools/ggml_oracle.c uses, so checksums line up bit for bit.
+fn fill(seed: u32, n: usize) -> Vec<u8> {
+    let mut s = seed;
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            (s >> 24) as u8
+        })
+        .collect()
+}
+
+/// `n_bytes` of random `dtype` blocks in which every scale field is a finite
+/// number, as in a real file. The decoded values are then finite, so tests and
+/// the per-format benchmark can compare them with tolerances.
+pub fn fill_finite(dtype: DType, seed: u32, n_bytes: usize) -> Vec<u8> {
+    let mut v = fill(seed, n_bytes);
+    let sb = dtype.row_bytes(dtype.block_values());
+    for blk in v.chunks_exact_mut(sb) {
+        let scales: &[usize] = match dtype {
+            DType::Q2K => &[80, 82],
+            DType::Q3K => &[108],
+            DType::Q4K | DType::Q5K => &[0, 2],
+            DType::Q6K => &[208],
+            DType::Q8K => {
+                blk[0..4].copy_from_slice(&0.01f32.to_le_bytes());
+                &[]
+            }
+            // IQ1_M has no d field: its super-scale is spread over the top
+            // nibbles of the last four scale words. Bit 14 of that word is the
+            // exponent's high bit, so clearing it keeps the value finite.
+            DType::IQ1M => {
+                blk[55] &= 0xbf;
+                &[]
+            }
+            DType::Q4_1 | DType::Q5_1 => &[0, 2],
+            DType::Q5_0 => &[0],
+            // The E8M0 scale is one byte. Clamp it to 2^-8..2^-1 so the products
+            // stay finite (a code of 12 times 2^127 would overflow to infinity).
+            DType::Mxfp4 => {
+                blk[0] = 120 + blk[1] % 8;
+                &[]
+            }
+            DType::Tq1_0 => &[52],
+            DType::Tq2_0 => &[64],
+            _ => &[0],
+        };
+        for &at in scales {
+            let scale = 0.01 * (1 + blk[at + 1] % 8) as f32;
+            blk[at..at + 2].copy_from_slice(&crate::tensor::f32_to_f16(scale).to_le_bytes());
+        }
+    }
+    v
 }
 
 #[cfg(test)]
@@ -393,57 +440,21 @@ mod tests {
         assert_eq!(out[0], 60.0);
     }
 
-    fn fill(seed: u32, n: usize) -> Vec<u8> {
-        // Same generator as tools/ggml_oracle.c so checksums line up bit for bit.
-        let mut s = seed;
-        (0..n)
-            .map(|_| {
-                s ^= s << 13;
-                s ^= s >> 17;
-                s ^= s << 5;
-                (s >> 24) as u8
-            })
-            .collect()
-    }
-
-    /// Like `fill`, but every scale field is a finite number, as in a real file.
-    /// The decoded values are then finite and can be compared with `==`-style
-    /// tolerances.
-    fn fill_finite(dtype: DType, seed: u32, n_bytes: usize) -> Vec<u8> {
-        let mut v = fill(seed, n_bytes);
-        let sb = dtype.row_bytes(dtype.block_values());
-        for blk in v.chunks_exact_mut(sb) {
-            let scales: &[usize] = match dtype {
-                DType::Q2K => &[80, 82],
-                DType::Q3K => &[108],
-                DType::Q4K | DType::Q5K => &[0, 2],
-                DType::Q6K => &[208],
-                DType::Q8K => {
-                    blk[0..4].copy_from_slice(&0.01f32.to_le_bytes());
-                    &[]
-                }
-                // IQ1_M has no d field: its super-scale is spread over the top
-                // nibbles of the last four scale words. Bit 14 of that word is the
-                // exponent's high bit, so clearing it keeps the value finite.
-                DType::IQ1M => {
-                    blk[55] &= 0xbf;
-                    &[]
-                }
-                _ => &[0],
-            };
-            for &at in scales {
-                let v = 0.01 * (1 + blk[at + 1] % 8) as f32;
-                blk[at..at + 2].copy_from_slice(&f16(v));
-            }
-        }
-        v
-    }
-
     #[test]
     fn gemv_matches_dequantized_dot_product() {
         let rows = 5;
         let k = 512;
-        for dtype in [DType::Q4K, DType::Q5K, DType::Q6K] {
+        for dtype in [
+            DType::Q4K,
+            DType::Q5K,
+            DType::Q6K,
+            DType::Q4_1,
+            DType::Q5_0,
+            DType::Q5_1,
+            DType::Mxfp4,
+            DType::Tq1_0,
+            DType::Tq2_0,
+        ] {
             let w = fill_finite(dtype, 0x9E37_79B9, rows * dtype.row_bytes(k));
             let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.37).sin()).collect();
             let (xq, xf) = quantize_x(&x);
@@ -496,9 +507,23 @@ mod tests {
         let mut xq = vec![0u8; k / 32 * Q8_BLOCK];
         cpu.quantize_act(&x, &mut xq);
         let xf = decode_q8(&xq, k);
-        for dtype in [DType::IQ4XS, DType::IQ2XXS, DType::IQ1S, DType::IQ3S, DType::IQ4NL, DType::Q8K] {
+        let formats = [
+            DType::IQ4XS,
+            DType::IQ2XXS,
+            DType::IQ1S,
+            DType::IQ3S,
+            DType::IQ4NL,
+            DType::Q8K,
+            DType::Q4_1,
+            DType::Q5_0,
+            DType::Q5_1,
+            DType::Mxfp4,
+            DType::Tq1_0,
+            DType::Tq2_0,
+        ];
+        for dtype in formats {
             let raw = fill_finite(dtype, 0x1234_5678, rows * dtype.row_bytes(k));
-            let t = Tensor { name: "t".into(), rows, cols: k, w: Weight::K(dtype, raw) };
+            let t = Tensor { name: "t".into(), rows, cols: k, w: Weight::Block(dtype, raw) };
             let mut got = vec![0f32; rows];
             cpu.gemv_prepared(&t, &xq, &mut got);
             let mut want = vec![0f32; rows];
@@ -519,7 +544,7 @@ mod tests {
     /// means the port computes the same numbers, including where it hits NaN.
     #[test]
     fn matches_llama_cpp_reference_checksums() {
-        let cases: [(DType, usize, usize, f64, usize, f64); 15] = [
+        let cases: &[(DType, usize, usize, f64, usize, f64)] = &[
         (DType::Q2K, 84, 4096, 119132018.70746708, 0, 183493212.25820065),
         (DType::Q3K, 110, 4096, -30336337.835128784, 0, 212186621.03392887),
         (DType::Q4K, 144, 4096, -4483077622.24794, 512, 4658809120.940598),
@@ -535,8 +560,15 @@ mod tests {
         (DType::IQ1M, 56, 4096, 22111.200899779797, 0, 1917513.436910972),
         (DType::IQ4NL, 18, 512, 9140069.325319707, 0, 90423200.57760292),
         (DType::IQ4XS, 136, 4096, 2374143591.7781577, 0, 22556026359.006844),
+        // The legacy, MXFP4 and ternary formats, from the same oracle at 4096 values.
+        (DType::Q4_1, 20, 4096, -3833189.198263943, 224, 147514724.22877258),
+        (DType::Q5_0, 22, 4096, 6264898.268350422, 160, 141044097.5230674),
+        (DType::Q5_1, 24, 4096, -84326071.69887823, 224, 309604112.94570726),
+        (DType::Mxfp4, 17, 4096, 7.030357260919299e38, 5, 3.324942665033545e39),
+        (DType::Tq1_0, 54, 4096, 90903.99245435, 0, 1025336.901352346),
+        (DType::Tq2_0, 66, 4096, 163106.45575976372, 0, 395483.30066275597),
         ];
-        for (dtype, bytes, count, sum, nonfinite, sum_abs) in cases {
+        for &(dtype, bytes, count, sum, nonfinite, sum_abs) in cases {
             assert_eq!(dtype.row_bytes(dtype.block_values()), bytes, "{dtype:?} block bytes");
             let n_blocks = count / dtype.block_values();
             let raw = fill(12345, n_blocks * bytes);

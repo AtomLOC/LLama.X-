@@ -18,6 +18,93 @@ static void check(const char *name, int ok, double detail) {
     if (!ok) failures++;
 }
 
+/* ---- legacy block encoder (test only) -----------------------------------
+ * Writes one 32-value block in the Q4_1, Q5_0 or Q5_1 layout, from each
+ * layout's own definition of a value: d*q + m for the _1 layouts and
+ * (q - 16)*d for Q5_0. The kernel is checked against this, not against
+ * another copy of its own decode. */
+#define LEGACY_MAX_BLOCK 24 /* Q5_1, the largest of the three */
+
+static size_t legacy_block_bytes(uint32_t qtype) {
+    switch (qtype) {
+    case 3: return 20; /* Q4_1 */
+    case 6: return 22; /* Q5_0 */
+    case 7: return 24; /* Q5_1 */
+    default: return 0;
+    }
+}
+
+/* IEEE binary16 bits of an f32, round to nearest. Anything below the f16
+ * normal range, zero included, becomes a signed zero; the encoder's scales
+ * never get that small. */
+static uint16_t f32_to_f16_bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t e = (int32_t)((u >> 23) & 0xFFu) - 127 + 15;
+    if (e <= 0) return (uint16_t)sign;
+    if (e >= 31) return (uint16_t)(sign | 0x7C00u);
+    uint32_t mant = u & 0x7FFFFFu;
+    uint32_t h = sign | ((uint32_t)e << 10) | (mant >> 13);
+    uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) h++;
+    return (uint16_t)h;
+}
+
+static void put_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void put_le32(uint8_t *p, uint32_t v) {
+    for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static int round_to_int(float v) { return (int)floorf(v + 0.5f); }
+
+static uint32_t clamp_code(int v, uint32_t top) {
+    if (v < 0) return 0;
+    if ((uint32_t)v > top) return top;
+    return (uint32_t)v;
+}
+
+/* Layout: d (f16), then m (f16) for the _1 layouts, then qh (u32) for the
+ * 5-bit layouts, then sixteen nibble bytes: byte j holds value j in its low
+ * nibble and value j + 16 in its high nibble. */
+static void encode_legacy_block(uint32_t qtype, const float *x, uint8_t *out) {
+    float lo = x[0], hi = x[0], maxv = 0.0f;
+    for (int j = 0; j < 32; j++) {
+        if (x[j] < lo) lo = x[j];
+        if (x[j] > hi) hi = x[j];
+        if (fabsf(x[j]) > fabsf(maxv)) maxv = x[j];
+    }
+    uint32_t q[32];
+    float d, m = 0.0f;
+    if (qtype == 6) {
+        /* Q5_0 as llama.cpp writes it: d = signed max / -16, so the largest
+         * magnitude lands on code 0 or 31. */
+        d = maxv / -16.0f;
+        float id = d != 0.0f ? 1.0f / d : 0.0f;
+        for (int j = 0; j < 32; j++) q[j] = clamp_code(round_to_int(x[j] * id) + 16, 31);
+    } else {
+        /* Q4_1 has 15 steps and Q5_1 has 31, both from the block minimum. */
+        uint32_t top = (qtype == 3) ? 15 : 31;
+        d = (hi - lo) / (float)top;
+        m = lo;
+        float id = d != 0.0f ? 1.0f / d : 0.0f;
+        for (int j = 0; j < 32; j++) q[j] = clamp_code(round_to_int((x[j] - m) * id), top);
+    }
+
+    put_le16(out, f32_to_f16_bits(d));
+    if (qtype != 6) put_le16(out + 2, f32_to_f16_bits(m));
+    uint32_t qh = 0;
+    for (int j = 0; j < 32; j++) qh |= ((q[j] >> 4) & 1u) << j;
+    if (qtype != 3) put_le32(out + (qtype == 6 ? 2 : 4), qh);
+    size_t qs_at = (qtype == 3) ? 4 : (qtype == 6) ? 6 : 8;
+    for (int j = 0; j < 16; j++)
+        out[qs_at + j] = (uint8_t)((q[j] & 0x0Fu) | ((q[j + 16] & 0x0Fu) << 4));
+}
+
 int main(void) {
     printf("llz kernel ABI check (version %u)\n", llz_kernel_version());
     check("block size", llz_kernel_block() == 32, (double)llz_kernel_block());
@@ -76,6 +163,60 @@ int main(void) {
         if (d > qerr) qerr = d;
     }
     check("gemv q4_0 (relative)", qerr < 0.05, qerr);
+
+    /* bf16: 2.0 is 0x4000, so W = 2*I is exact and y must equal 2*x. */
+    uint8_t bw[32 * 32 * 2];
+    memset(bw, 0, sizeof(bw));
+    for (int i = 0; i < 32; i++) bw[(i * 32 + i) * 2 + 1] = 0x40;
+    llz_gemv_bf16(bw, xin, yout, 32, 32);
+    double berr = 0.0;
+    for (int i = 0; i < 32; i++) {
+        double d = fabs((double)yout[i] - 2.0 * (double)xin[i]);
+        if (d > berr) berr = d;
+    }
+    check("gemv bf16 identity", berr < 1e-4, berr);
+
+    /* Q4_1, Q5_0 and Q5_1: every row of 2*I is one block holding a single 2.0,
+     * encoded here with each layout's own formula, then multiplied by x. */
+    static const uint32_t legacy_types[] = {3, 6, 7};
+    static const char *legacy_names[] = {"gemv q4_1 (relative)", "gemv q5_0 (relative)", "gemv q5_1 (relative)"};
+    for (int t = 0; t < 3; t++) {
+        uint8_t lw[32 * LEGACY_MAX_BLOCK];
+        memset(lw, 0, sizeof(lw));
+        for (int i = 0; i < 32; i++) {
+            float row[32];
+            for (int j = 0; j < 32; j++) row[j] = (j == i) ? 2.0f : 0.0f;
+            encode_legacy_block(legacy_types[t], row, lw + (size_t)i * legacy_block_bytes(legacy_types[t]));
+        }
+        llz_gemv_legacy(lw, qx8, yout, 32, 32, legacy_types[t]);
+        double lerr = 0.0;
+        for (int i = 0; i < 32; i++) {
+            double want = 2.0 * (double)xin[i];
+            double d = fabs((double)yout[i] - want) / (fabs(want) + 1e-6);
+            if (d > lerr) lerr = d;
+        }
+        check(legacy_names[t], lerr < 0.05, lerr);
+    }
+
+    /* MXFP4: E8M0 scale 127 is 0.5 and table code 4 is 4, so each row of 2*I is one
+     * 32-value block with code 4 in its diagonal lane and zero elsewhere. Lanes
+     * 0..15 are the low nibbles of bytes 0..15, lanes 16..31 the high nibbles. */
+    uint8_t mx[32 * 17];
+    memset(mx, 0, sizeof(mx));
+    for (int i = 0; i < 32; i++) {
+        uint8_t *blk = mx + i * 17;
+        blk[0] = 127;
+        if (i < 16) blk[1 + i] |= 0x04;
+        else blk[1 + (i - 16)] |= 0x40;
+    }
+    llz_gemv_intq(mx, qx8, yout, 32, 32, 39);
+    double ierr = 0.0;
+    for (int i = 0; i < 32; i++) {
+        double want = 2.0 * (double)xin[i];
+        double d = fabs((double)yout[i] - want) / (fabs(want) + 1e-6);
+        if (d > ierr) ierr = d;
+    }
+    check("gemv mxfp4 (relative)", ierr < 0.05, ierr);
 
     /* The paired and quad kernels must be bit-identical per token to the
      * single-token calls: compare raw float bits, not a tolerance. */
