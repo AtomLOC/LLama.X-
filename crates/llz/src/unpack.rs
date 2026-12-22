@@ -124,12 +124,48 @@ fn source_type(g: &Gguf, name: &str) -> &'static str {
     }
 }
 
+/// Names Windows resolves to a device whatever follows them. Windows reads the
+/// part of a file name before its first dot, so `nul.weight.f16` is the null
+/// device too.
+const WINDOWS_DEVICES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+    "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 /// `name` with every byte outside `[A-Za-z0-9._-]` replaced by `_`, plus the
-/// extension. Slashes never survive, so a tensor name cannot escape `out_dir`.
+/// extension. Slashes never survive, so a tensor name cannot escape `out_dir`,
+/// and a device name is prefixed so the write lands in a file.
 fn file_name(name: &str, ext: &str) -> String {
-    let safe: String = name
+    let mut safe: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
         .collect();
+    let stem = safe.split('.').next().unwrap_or_default();
+    if WINDOWS_DEVICES.iter().any(|d| d.eq_ignore_ascii_case(stem)) {
+        safe.insert(0, '_');
+    }
     format!("{safe}.{ext}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_name;
+
+    #[test]
+    fn a_tensor_name_never_names_a_windows_device() {
+        // `NUL.f16` is the null device on Windows, so a tensor called `nul` used
+        // to report success while its bytes went nowhere.
+        // The device is the part before the first dot, so `nul.weight` counts too.
+        for name in ["NUL", "nul.weight", "con", "Com1", "lpt9", "AUX", "prn"] {
+            let file = file_name(name, "f16");
+            let stem = file.split('.').next().unwrap_or_default();
+            let bare = name.split('.').next().unwrap_or_default();
+            assert!(
+                !stem.eq_ignore_ascii_case(bare),
+                "`{name}` became `{file}`, which Windows reads as a device"
+            );
+        }
+        assert_eq!(file_name("blk.0.attn_q.weight", "f16"), "blk.0.attn_q.weight.f16");
+        assert_eq!(file_name("nullable.weight", "f16"), "nullable.weight.f16", "only whole device names change");
+    }
 }

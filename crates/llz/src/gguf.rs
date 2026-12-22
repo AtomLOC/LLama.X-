@@ -204,7 +204,8 @@ impl DType {
     /// that is a multiple of it. 1 for the dense types.
     pub fn block_values(&self) -> usize {
         match self {
-            DType::Q4_0 | DType::Q8_0 | DType::Q2_0 | DType::Q3_0 | DType::IQ4NL => 32,
+            DType::Q4_0 | DType::Q4_1 | DType::Q5_0 | DType::Q5_1 | DType::Q8_0 | DType::Q8_1 => 32,
+            DType::Q2_0 | DType::Q3_0 | DType::IQ4NL => 32,
             _ if self.is_k() || self.decoded_in_rust() => 256,
             _ => 1,
         }
@@ -715,11 +716,14 @@ impl Gguf {
             if elems > MAX_ELEMS {
                 return Err(format!("tensor `{}` declares {elems} values", t.name));
             }
-            if !t.dtype.supported() {
-                // Size is only known for the formats this build decodes; the
-                // loader rejects the tensor itself with a clearer message.
+            if let DType::Other(_) = t.dtype {
+                // An id with no known layout has no size to check. Whoever reads
+                // the tensor refuses it and names the id.
                 continue;
             }
+            // Every known type is bounds-checked, not only the ones this build
+            // decodes: `unpack --dtype native` copies the bytes of any tensor, and
+            // an offset past the end used to panic there.
             let block = t.dtype.block_values() as u128;
             if !cols.is_multiple_of(block) {
                 return Err(format!(
@@ -903,6 +907,52 @@ mod tests {
         };
         assert_eq!(g.tensors.len(), 0);
         assert!(matches!(g.get("general.architecture"), Some(Value::Array(_))));
+    }
+
+    /// A GGUF with no metadata and one tensor of `dtype_id` and `dims`, placed at
+    /// `offset`, followed by `data_len` zero bytes of data.
+    fn one_tensor_gguf(dims: &[u64], dtype_id: u32, offset: u64, data_len: usize) -> Vec<u8> {
+        let name = b"blk.0.test";
+        let mut b = Vec::new();
+        b.extend_from_slice(GGUF_MAGIC);
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&1u64.to_le_bytes()); // tensor count
+        b.extend_from_slice(&0u64.to_le_bytes()); // metadata count
+        b.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        b.extend_from_slice(name);
+        b.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for d in dims {
+            b.extend_from_slice(&d.to_le_bytes());
+        }
+        b.extend_from_slice(&dtype_id.to_le_bytes());
+        b.extend_from_slice(&offset.to_le_bytes());
+        while b.len() % 32 != 0 {
+            b.push(0);
+        }
+        b.resize(b.len() + data_len, 0);
+        b
+    }
+
+    #[test]
+    fn a_tensor_outside_the_file_is_rejected_even_when_this_build_cannot_decode_it() {
+        // Q4_1 (id 3) is not decoded here, but its bytes still have to lie inside
+        // the file: `unpack --dtype native` slices them, and a bad offset used to
+        // panic there instead of returning an error.
+        let b = one_tensor_gguf(&[32, 1], 3, 1 << 40, 20);
+        assert!(Gguf::parse(b).is_err(), "an offset past the end must be rejected");
+    }
+
+    #[test]
+    fn a_block_format_must_fill_whole_blocks_even_when_unsupported() {
+        // Q4_1 stores 32 values per block; 33 columns cannot be addressed.
+        let b = one_tensor_gguf(&[33, 1], 3, 0, 40);
+        assert!(Gguf::parse(b).is_err(), "33 columns of Q4_1 must be rejected");
+    }
+
+    #[test]
+    fn a_whole_unsupported_block_tensor_inside_the_file_still_parses() {
+        let b = one_tensor_gguf(&[32, 1], 3, 0, 20);
+        assert!(Gguf::parse(b).is_ok(), "a legal Q4_1 tensor must not be rejected");
     }
 
     #[test]

@@ -823,3 +823,117 @@ fn unpack_writes_each_tensor_raw_and_decoded() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
+/// A GGUF with no tensors whose metadata is `arch` plus the given u32 keys.
+fn gguf_with_u32_keys(arch: &str, keys: &[(&str, u32)]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(b"GGUF");
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes()); // tensors
+    b.extend_from_slice(&(keys.len() as u64 + 1).to_le_bytes()); // kv pairs
+    put_str(&mut b, "general.architecture");
+    b.extend_from_slice(&8u32.to_le_bytes());
+    put_str(&mut b, arch);
+    for (k, v) in keys {
+        put_str(&mut b, k);
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
+/// Parse `keys` as a llama-family config. Returns the config error, if any.
+fn llama_config(n_head: u32, n_head_kv: u32, n_embd: u32) -> Result<(), String> {
+    let g = Gguf::parse(gguf_with_u32_keys(
+        "llama",
+        &[
+            ("llama.block_count", 1),
+            ("llama.attention.head_count", n_head),
+            ("llama.attention.head_count_kv", n_head_kv),
+            ("llama.embedding_length", n_embd),
+        ],
+    ))
+    .expect("metadata-only file parses");
+    crate::model::Config::from_gguf(&g).map(|_| ())
+}
+
+#[test]
+fn a_consistent_attention_shape_is_accepted() {
+    assert!(llama_config(4, 2, 64).is_ok());
+    assert!(llama_config(4, 4, 64).is_ok(), "plain multi-head attention");
+}
+
+#[test]
+fn zero_kv_heads_is_a_config_error_not_an_out_of_bounds_read() {
+    // A KV cache with no heads is empty, and the attention kernel reads it
+    // without bounds checks, so this must be refused before any kernel runs.
+    let err = llama_config(4, 0, 64).expect_err("zero KV heads must be rejected");
+    assert!(err.contains("head_count_kv"), "error should name the key: {err}");
+}
+
+#[test]
+fn kv_heads_must_divide_the_query_heads() {
+    assert!(llama_config(4, 8, 64).is_err(), "more KV heads than query heads");
+    assert!(llama_config(6, 4, 60).is_err(), "6 query heads cannot group onto 4 KV heads");
+}
+
+#[test]
+#[should_panic(expected = "rmsnorm needs")]
+fn rmsnorm_refuses_a_weight_shorter_than_the_hidden_state() {
+    // The kernel reads one weight per hidden value; a short norm tensor would be
+    // read past its end.
+    let cpu = crate::backend::cpu::Cpu::new(1);
+    let x = [1.0f32; 8];
+    let w = [1.0f32; 4];
+    let mut out = [0.0f32; 8];
+    cpu.rmsnorm(&x, &w, &mut out, 1e-5);
+}
+
+/// A tensor record for shape checks, which read only its dimensions.
+fn shaped(rows: usize, cols: usize) -> crate::tensor::Tensor {
+    crate::tensor::Tensor {
+        name: String::new(),
+        rows,
+        cols,
+        w: crate::tensor::Weight::F32(Vec::new()),
+    }
+}
+
+#[test]
+fn a_projection_that_disagrees_with_the_header_is_rejected() {
+    // Width 64, 4 query heads of 16, 2 KV heads: q is 64x64, k and v are 32x64,
+    // and the default feed-forward width is 4x the width.
+    let g = Gguf::parse(gguf_with_u32_keys(
+        "llama",
+        &[
+            ("llama.block_count", 1),
+            ("llama.attention.head_count", 4),
+            ("llama.attention.head_count_kv", 2),
+            ("llama.embedding_length", 64),
+        ],
+    ))
+    .expect("metadata parses");
+    let cfg = crate::model::Config::from_gguf(&g).expect("config");
+    let mut t = std::collections::HashMap::new();
+    for (name, rows, cols) in [
+        ("token_embd.weight", 100, 64),
+        ("output_norm.weight", 1, 64),
+        ("blk.0.attn_norm.weight", 1, 64),
+        ("blk.0.attn_q.weight", 64, 64),
+        ("blk.0.attn_k.weight", 32, 64),
+        ("blk.0.attn_v.weight", 32, 64),
+        ("blk.0.attn_output.weight", 64, 64),
+        ("blk.0.ffn_norm.weight", 1, 64),
+        ("blk.0.ffn_gate.weight", 256, 64),
+        ("blk.0.ffn_up.weight", 256, 64),
+        ("blk.0.ffn_down.weight", 64, 256),
+    ] {
+        t.insert(name.to_string(), shaped(rows, cols));
+    }
+    assert!(crate::model::check_shapes(&cfg, &t).is_ok(), "a consistent model must pass");
+
+    // A K projection as wide as the query heads disagrees with the two KV heads.
+    t.insert("blk.0.attn_k.weight".to_string(), shaped(64, 64));
+    let err = crate::model::check_shapes(&cfg, &t).expect_err("a wrong K shape must be rejected");
+    assert!(err.contains("blk.0.attn_k.weight"), "error should name the tensor: {err}");
+}

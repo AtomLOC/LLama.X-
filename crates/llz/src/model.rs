@@ -62,9 +62,27 @@ impl Config {
         let n_head = u("attention.head_count").ok_or("GGUF missing attention.head_count")? as usize;
         let n_head_kv = u("attention.head_count_kv").unwrap_or(n_head as u32) as usize;
         let n_embd = u("embedding_length").ok_or("GGUF missing embedding_length")? as usize;
+        // These counts size buffers and divide by one another. Refuse a shape
+        // that cannot be a model before any of that runs: the attention kernel
+        // reads the KV cache without bounds checks, and an empty cache or a
+        // head that maps past the last KV head is a read outside the buffer.
+        if n_layer == 0 || n_head == 0 || n_embd == 0 {
+            return Err(format!(
+                "GGUF declares {n_layer} blocks, {n_head} heads and width {n_embd}; each must be at least 1"
+            ));
+        }
+        if n_head_kv == 0 || n_head_kv > n_head || !n_head.is_multiple_of(n_head_kv) {
+            return Err(format!(
+                "GGUF head_count_kv {n_head_kv} must be at least 1 and divide head_count {n_head}"
+            ));
+        }
         let n_ff = u("feed_forward_length").unwrap_or((n_embd * 4) as u32) as usize;
         let n_ctx_train = u("context_length").unwrap_or(2048) as usize;
         let head_dim = u("attention.key_length").map(|v| v as usize).unwrap_or(n_embd / n_head);
+        // RoPE rotates each head in pairs (`i`, `i + head_dim/2`).
+        if head_dim == 0 || !head_dim.is_multiple_of(2) {
+            return Err(format!("GGUF head dimension {head_dim} must be a positive even number"));
+        }
         let rope_theta = g.f32(&key("rope.freq_base")).unwrap_or(10000.0);
         let eps = g.f32(&key("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5);
         let qk_norm = g.tensor("blk.0.attn_q_norm.weight").is_some();
@@ -244,6 +262,48 @@ pub(crate) fn require_tensors(
     Ok(())
 }
 
+/// Every tensor the graph multiplies must have the shape its header implies.
+/// `require_tensors` only proves the names exist. Without this, a file whose
+/// projections disagree with its header runs on buffers sized for the header,
+/// and the kernels, which trust those sizes, read or write past them.
+pub(crate) fn check_shapes(cfg: &Config, tensors: &HashMap<String, Tensor>) -> Result<(), String> {
+    fn need(tensors: &HashMap<String, Tensor>, name: &str, rows: usize, cols: usize) -> Result<(), String> {
+        let t = tensors.get(name).ok_or_else(|| format!("model is missing tensor `{name}`"))?;
+        if (t.rows, t.cols) != (rows, cols) {
+            return Err(format!(
+                "`{name}` is {}x{} but its header implies {rows}x{cols}",
+                t.rows, t.cols
+            ));
+        }
+        Ok(())
+    }
+    let (d, hd) = (cfg.n_embd, cfg.head_dim);
+    let (q_width, kv_width) = (cfg.n_head * hd, cfg.n_head_kv * hd);
+    let vocab = tensors.get("token_embd.weight").map_or(0, |t| t.rows);
+    need(tensors, "token_embd.weight", vocab, d)?;
+    need(tensors, "output_norm.weight", 1, d)?;
+    if tensors.contains_key("output.weight") {
+        need(tensors, "output.weight", vocab, d)?;
+    }
+    for l in 0..cfg.n_layer {
+        let p = |n: &str| format!("blk.{l}.{n}.weight");
+        need(tensors, &p("attn_norm"), 1, d)?;
+        need(tensors, &p("attn_q"), q_width, d)?;
+        need(tensors, &p("attn_k"), kv_width, d)?;
+        need(tensors, &p("attn_v"), kv_width, d)?;
+        need(tensors, &p("attn_output"), d, q_width)?;
+        need(tensors, &p("ffn_norm"), 1, d)?;
+        need(tensors, &p("ffn_gate"), cfg.n_ff, d)?;
+        need(tensors, &p("ffn_up"), cfg.n_ff, d)?;
+        need(tensors, &p("ffn_down"), d, cfg.n_ff)?;
+        if cfg.qk_norm {
+            need(tensors, &p("attn_q_norm"), 1, hd)?;
+            need(tensors, &p("attn_k_norm"), 1, hd)?;
+        }
+    }
+    Ok(())
+}
+
 impl Model {
     pub fn load(path: &str, threads: usize) -> Result<Model, String> {
         let g = Gguf::open(path).map_err(|e| format!("{path}: {e}"))?;
@@ -323,6 +383,7 @@ impl Model {
             }
         }
         require_tensors(&tensors, cfg.n_layer)?;
+        check_shapes(&cfg, &tensors)?;
         let tok = Tokenizer::from_gguf(&g)?;
         Ok(Model {
             cfg,
@@ -691,7 +752,7 @@ impl Default for GenParams {
 }
 
 impl Runner {
-    pub fn new(model: Model, n_ctx: usize) -> Runner {
+    pub fn new(model: Model, n_ctx: usize) -> Result<Runner, String> {
         // KV rows are per application of a block, not per stored block: a looped
         // model's repeated block attends over its own history each time round.
         let n_layer = model.cfg.kv_slots;
@@ -703,7 +764,12 @@ impl Runner {
         let head_dim = model.cfg.head_dim;
         let kv_stride = n_kv * head_dim;
         let n_ctx = n_ctx.min(model.cfg.n_ctx_train.max(64));
-        let kv_len = n_ctx * kv_stride;
+        // Both factors come from the header, so their product can exceed what a
+        // usize holds. A wrapped product would be a small buffer that the kernel
+        // then reads as if it were full.
+        let kv_len = n_ctx
+            .checked_mul(kv_stride)
+            .ok_or_else(|| format!("context of {n_ctx} tokens is too large for this model's KV cache"))?;
         let s = Scratch {
             x: vec![0.0; n_embd],
             xn: vec![0.0; n_embd],
@@ -738,15 +804,15 @@ impl Runner {
         let model_quant = model.kv_quant;
         let keep_k = if model.kv_keep_k > 0.0 { Some(model.kv_keep_k) } else { None };
         let keep_v = if model.kv_keep_v > 0.0 { Some(model.kv_keep_v) } else { None };
-        Runner {
+        Ok(Runner {
             model,
             plan,
             n_ctx,
             pos: 0,
             kv_iquf: model_quant,
             batch_prefill: std::env::var_os("LLZ_NO_BATCH").is_none(),
-            kv_k: if model_quant { Vec::new() } else { vec![vec![0.0; kv_len]; n_layer] },
-            kv_v: if model_quant { Vec::new() } else { vec![vec![0.0; kv_len]; n_layer] },
+            kv_k: if model_quant { Vec::new() } else { zeroed_layers(n_layer, kv_len)? },
+            kv_v: if model_quant { Vec::new() } else { zeroed_layers(n_layer, kv_len)? },
             kvq_k: if model_quant { vec![KvIquf::new(n_ctx, kv_stride, keep_k); n_layer] } else { Vec::new() },
             kvq_v: if model_quant { vec![KvIquf::new(n_ctx, kv_stride, keep_v); n_layer] } else { Vec::new() },
             s,
@@ -760,7 +826,7 @@ impl Runner {
             } else {
                 None
             },
-        }
+        })
     }
 
     /// The phase breakdown, when `LLZ_PROFILE=1` asked for one.
@@ -1453,6 +1519,20 @@ impl Runner {
     pub fn logit_checksum(&self) -> f64 {
         self.s.logits.iter().map(|v| *v as f64).sum::<f64>() / self.s.logits.len().max(1) as f64
     }
+}
+
+/// `layers` zeroed f32 buffers of `len` values. The length comes from the model
+/// header, so a reservation that fails is reported, not turned into an abort.
+fn zeroed_layers(layers: usize, len: usize) -> Result<Vec<Vec<f32>>, String> {
+    (0..layers)
+        .map(|_| {
+            let mut v = Vec::new();
+            v.try_reserve_exact(len)
+                .map_err(|e| format!("cannot reserve {len} KV values per layer: {e}"))?;
+            v.resize(len, 0.0);
+            Ok(v)
+        })
+        .collect()
 }
 
 /// Shape of one batched attention call.

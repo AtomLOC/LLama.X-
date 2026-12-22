@@ -402,7 +402,7 @@ pub fn model_bench(
     // a long conversation. `--prompt-tokens` fills the context with BOS copies.
     let prompt_len = prompt_tokens.max(1);
     let n_ctx = prompt_len + n_predict + 8;
-    let mut runner = Runner::new(model, n_ctx);
+    let mut runner = Runner::new(model, n_ctx)?;
     let prompt: Vec<u32> = vec![runner.model.cfg.bos; prompt_len];
     let gp = GenParams { max_tokens: n_predict, temp: 0.0, top_k: 1, top_p: 1.0, repeat_penalty: 1.0, seed: 7 };
     let (_, stats) = runner.generate(&prompt, &gp, |_| {});
