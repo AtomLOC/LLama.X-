@@ -40,6 +40,10 @@ USAGE:
   llz serve <model.gguf> [options]          OpenAI-compatible HTTP on 127.0.0.1 (LLZ_API_KEY)
   llz bench <model.gguf> [options]          end-to-end tokens/s
   llz bench-kernels [options]               kernel microbenchmarks
+  llz bench-gemv [options]                  one projection: GB/s per thread count
+                                            --quant q8_0|q4_0, --rows N, --cols N,
+                                            --threads 1,4, --reps N, --vectors N
+                                            (N>1 times the batched GEMM)
   llz decompile <model> -o <out.gguf>       dequantize QUF/GGUF to plain GGUF
   llz unpack <model> -o <dir>               one raw file per tensor + manifest.json
                                             --dtype f16 (default), f32, or native
@@ -121,6 +125,7 @@ fn main() {
         "ppl" => cmd_ppl(rest),
         "bench" => cmd_bench(rest),
         "bench-kernels" => cmd_bench_kernels(rest),
+        "bench-gemv" => cmd_bench_gemv(rest),
         "decompile" => cmd_decompile(rest),
         "unpack" => cmd_unpack(rest),
         "quf" => cmd_quf(rest),
@@ -1488,6 +1493,37 @@ fn cmd_decompile(args: &[String]) -> i32 {
         Err(e) => {
             eprintln!("error: {e}");
             1
+        }
+    }
+}
+
+fn cmd_bench_gemv(args: &[String]) -> i32 {
+    let quant = flag(args, "--quant").unwrap_or("q8_0");
+    let rows = parse_usize(args, "--rows", 6144);
+    let cols = parse_usize(args, "--cols", 2048);
+    let reps = parse_usize(args, "--reps", 5);
+    let threads: Vec<usize> = flag(args, "--threads")
+        .unwrap_or("1,4")
+        .split(',')
+        .filter_map(|t| t.trim().parse().ok())
+        .collect();
+    if threads.is_empty() {
+        eprintln!("--threads takes a comma-separated list, e.g. 1,4");
+        return 2;
+    }
+    let vectors = parse_usize(args, "--vectors", 1);
+    match bench::gemv_stream(quant, rows, cols, vectors, &threads, reps) {
+        Ok(rows_out) => {
+            println!("{quant} {} {rows}x{cols}, best of {reps}", if vectors == 1 { "GEMV" } else { "GEMM" });
+            println!("{:>8} {:>10} {:>10}", "threads", "ms", "GB/s");
+            for (n, ms, gbps) in rows_out {
+                println!("{n:>8} {ms:>10.3} {gbps:>10.2}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            2
         }
     }
 }
