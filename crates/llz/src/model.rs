@@ -1284,6 +1284,19 @@ impl Runner {
         &mut self,
         prompt: &[u32],
         params: &GenParams,
+        on_token: impl FnMut(u32),
+    ) -> (Vec<u32>, Stats) {
+        self.generate_until(prompt, params, |_| false, on_token)
+    }
+
+    /// `generate`, plus a caller-side stop: `stop(id)` is asked about each token
+    /// before it is emitted, and a true answer ends the run without emitting it.
+    /// The server uses it for turn-end markers that a model does not flag as EOG.
+    pub fn generate_until(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        mut stop: impl FnMut(u32) -> bool,
         mut on_token: impl FnMut(u32),
     ) -> (Vec<u32>, Stats) {
         let mut stats = Stats::default();
@@ -1308,7 +1321,7 @@ impl Runner {
         let start = Instant::now();
         let mut next = sampler.sample(&mut self.s.logits, &recent);
         for step in 0..params.max_tokens {
-            if self.model.tok.is_eog(next) {
+            if self.model.tok.is_eog(next) || stop(next) {
                 break;
             }
             out.push(next);

@@ -147,6 +147,11 @@ cannot run yet (K-quants). Decoded output is row-major little endian: load a fil
 `np.fromfile(p, "<f4").reshape(shape)`. A `.quf` file has no native form, so it needs
 `--dtype f16` or `f32`.
 
+Unpacking streams. The header is read from the front of the file, and each tensor is
+decoded a few MiB of rows at a time straight into its output file, so memory does not
+grow with the model. On a 2.2 GB Q8_0 model (64 tensors of 4096 x 8192, `--dtype f16`),
+peak resident memory fell from 6,006 MiB to 69 MiB, and the output is byte-identical.
+
 ## The `.quf` container
 
 `.quf` is this project's own format. Every weight is stored twice — a **base** stream

@@ -165,20 +165,30 @@ pub struct Tensor {
 
 impl Tensor {
     pub fn load(g: &Gguf, info: &TensorInfo) -> Result<Tensor, String> {
-        if !info.dtype.supported() {
-            return Err(format!(
-                "tensor `{}` uses {} which this build does not decode yet \
-                 (supported: f32, f16, q2_0, q3_0, q4_0, q8_0, q2_k..q8_k, iq1_s..iq4_xs, and QUF pairs)",
-                info.name,
-                info.dtype.name()
-            ));
+        // Checked before the bytes are sliced: a format this build cannot decode
+        // has no size it can trust, so its slice could run off the file.
+        Tensor::check_supported(&info.name, info.dtype)?;
+        Tensor::from_raw(&info.name, info.dtype, info.rows(), info.cols(), g.tensor_bytes(info))
+    }
+
+    /// Fails with the reason when this build cannot decode `dtype`.
+    pub fn check_supported(name: &str, dtype: DType) -> Result<(), String> {
+        if dtype.supported() {
+            return Ok(());
         }
-        let raw = g.tensor_bytes(info);
-        let cols = info.cols();
-        let rows = info.rows();
-        let expected = info.dtype.row_bytes(cols) * rows;
-        assert_eq!(raw.len(), expected, "tensor `{}` size mismatch", info.name);
-        let w = match info.dtype {
+        Err(format!(
+            "tensor `{name}` uses {} which this build does not decode yet \
+             (supported: f32, f16, q2_0, q3_0, q4_0, q8_0, q2_k..q8_k, iq1_s..iq4_xs, and QUF pairs)",
+            dtype.name()
+        ))
+    }
+
+    /// A tensor of `rows` rows of `cols` values stored in `dtype`, back to back
+    /// in `raw`. Streaming readers build one of these per chunk of rows.
+    pub fn from_raw(name: &str, dtype: DType, rows: usize, cols: usize, raw: &[u8]) -> Result<Tensor, String> {
+        Tensor::check_supported(name, dtype)?;
+        assert_eq!(raw.len(), dtype.row_bytes(cols) * rows, "tensor `{name}` size mismatch");
+        let w = match dtype {
             DType::F32 => Weight::F32(
                 raw.as_chunks::<4>()
                     .0
@@ -194,7 +204,7 @@ impl Tensor {
             d if d.is_k() || d.decoded_in_rust() => Weight::K(d, raw.to_vec()),
             _ => unreachable!(),
         };
-        Ok(Tensor { name: info.name.clone(), rows, cols, w })
+        Ok(Tensor { name: name.to_string(), rows, cols, w })
     }
 
     /// One row dequantized to f32 (embeddings, norms).

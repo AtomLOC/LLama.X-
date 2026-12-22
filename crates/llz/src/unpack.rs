@@ -6,13 +6,19 @@
 //! reader can open one with `np.fromfile(p, "<f4").reshape(shape)`. Native
 //! mode writes the packed bytes exactly as stored. It works for any type the
 //! file can hold, including the K-quants this runtime cannot run yet.
+//!
+//! Memory does not grow with the model. The header is read from the front of
+//! the file, and each tensor moves through a few MiB of rows at a time (see
+//! `stream`), so unpacking a 7B model holds about as much as a 135M one.
 
 use std::collections::HashSet;
+use std::fs::File;
 use std::path::Path;
 
-use crate::gguf::{DType, Gguf};
+use crate::gguf::DType;
 use crate::json::{arr, num, obj, s};
-use crate::quf::{gather_tensors, DecompileDtype, OutTensor};
+use crate::quf::DecompileDtype;
+use crate::stream::{self, CHUNK_VALUES};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -53,38 +59,63 @@ pub struct UnpackReport {
 /// Unpack `src_path` into `out_dir` (created if missing). Writes one file per
 /// tensor named `<tensor name>.<f16|f32|bin>` and a `manifest.json` beside them.
 pub fn unpack(src_path: &str, out_dir: &str, mode: Mode) -> Result<UnpackReport, String> {
-    let g = Gguf::open(src_path).map_err(|e| format!("{src_path}: {e}"))?;
-    let tensors = match mode {
-        Mode::Decoded(dt) => gather_tensors(&g, dt.dtype())?,
-        Mode::Native => native_tensors(&g)?,
+    let (header, mut src) = stream::open_model(src_path).map_err(|e| format!("{src_path}: {e}"))?;
+    let out_dt = match mode {
+        Mode::Decoded(dt) => Some(dt.dtype()),
+        Mode::Native => None,
     };
+    if out_dt.is_none() && header.quf.is_some() {
+        return Err(
+            "a QUF file stores each weight as two streams, so it has no native per-tensor form; \
+             use --dtype f16 or f32"
+                .to_string(),
+        );
+    }
+    let tensors = stream::logical_tensors(header.quf.is_some(), header.data_start, &header.tensors);
+
+    // Refuse everything that can be refused before the first file is created.
+    let mut used = HashSet::new();
+    for t in &tensors {
+        match (out_dt, t.base.dtype) {
+            (Some(dt), _) => stream::check_decodable(t, dt)?,
+            (None, DType::Other(id)) => {
+                return Err(format!("tensor `{}` has unknown ggml type {id}", t.name));
+            }
+            (None, _) => {}
+        }
+        let file = file_name(&t.name, mode.extension());
+        if !used.insert(file.clone()) {
+            return Err(format!("two tensors map to the same file `{file}`"));
+        }
+    }
 
     let dir = Path::new(out_dir);
     std::fs::create_dir_all(dir).map_err(|e| format!("{out_dir}: {e}"))?;
 
-    let mut used = HashSet::new();
     let mut entries = Vec::with_capacity(tensors.len());
     let mut total = 0usize;
-    for (name, _, dims, data) in &tensors {
-        let file = file_name(name, mode.extension());
-        if !used.insert(file.clone()) {
-            return Err(format!("two tensors map to the same file `{file}`"));
+    for t in &tensors {
+        let file = file_name(&t.name, mode.extension());
+        let mut out = File::create(dir.join(&file)).map_err(|e| format!("{out_dir}/{file}: {e}"))?;
+        let written = match out_dt {
+            Some(dt) => stream::write_decoded(&mut src, t, dt, CHUNK_VALUES, &mut out),
+            None => stream::write_raw(&mut src, &t.base, &mut out),
         }
-        std::fs::write(dir.join(&file), data).map_err(|e| format!("{out_dir}/{file}: {e}"))?;
-        total += data.len();
+        .map_err(|e| format!("{out_dir}/{file}: {e}"))?;
+        total += written;
         entries.push(obj(vec![
-            ("name", s(name)),
+            ("name", s(&t.name)),
             ("file", s(&file)),
-            ("type", s(source_type(&g, name))),
-            ("dims", arr(dims.iter().map(|d| num(*d as f64)).collect())),
-            ("shape", arr(dims.iter().rev().map(|d| num(*d as f64)).collect())),
-            ("bytes", num(data.len() as f64)),
+            ("type", s(t.source_type())),
+            ("dims", arr(t.dims.iter().map(|d| num(*d as f64)).collect())),
+            ("shape", arr(t.dims.iter().rev().map(|d| num(*d as f64)).collect())),
+            ("bytes", num(written as f64)),
         ]));
     }
 
     let manifest = obj(vec![
         ("format", s("llz-unpack-1")),
-        ("architecture", s(g.arch())),
+        ("architecture", s(header.arch())),
         ("output", s(mode.label())),
         ("tensors", arr(entries)),
     ]);
@@ -93,35 +124,6 @@ pub fn unpack(src_path: &str, out_dir: &str, mode: Mode) -> Result<UnpackReport,
         .map_err(|e| format!("{out_dir}/manifest.json: {e}"))?;
 
     Ok(UnpackReport { tensors: tensors.len(), bytes: total })
-}
-
-/// Every tensor as its packed bytes. A QUF pair has no single packed form, so
-/// it is refused here and the caller must pick a decoded dtype.
-fn native_tensors(g: &Gguf) -> Result<Vec<OutTensor>, String> {
-    if g.quf.is_some() {
-        return Err(
-            "a QUF file stores each weight as two streams, so it has no native per-tensor form; \
-             use --dtype f16 or f32"
-                .to_string(),
-        );
-    }
-    let mut out = Vec::with_capacity(g.tensors.len());
-    for info in &g.tensors {
-        if let DType::Other(id) = info.dtype {
-            return Err(format!("tensor `{}` has unknown ggml type {id}", info.name));
-        }
-        out.push((info.name.clone(), info.dtype, info.dims.clone(), g.tensor_bytes(info).to_vec()));
-    }
-    Ok(out)
-}
-
-/// The packed type recorded for a tensor. A merged QUF pair has no single
-/// GGUF type, so it is labelled `quf`.
-fn source_type(g: &Gguf, name: &str) -> &'static str {
-    match g.tensor(name) {
-        Some(info) => info.dtype.name(),
-        None => "quf",
-    }
 }
 
 /// `name` with every byte outside `[A-Za-z0-9._-]` replaced by `_`, plus the

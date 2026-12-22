@@ -824,6 +824,193 @@ fn unpack_writes_each_tensor_raw_and_decoded() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn streamed_rows_are_the_same_bytes_for_any_chunk_size() {
+    use crate::gguf::DType;
+    use crate::quf::write_gguf;
+    use crate::stream::{logical_tensors, write_decoded, Image, CHUNK_VALUES};
+    use crate::tensor::Tensor;
+
+    let dir = std::env::temp_dir().join(format!("llz-stream-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("in.gguf");
+    let src = src.to_str().unwrap();
+
+    // 37 rows of 64 values. A 128-value budget decodes 2 rows per step, so the
+    // steps end on an odd row and every chunk boundary is crossed.
+    let vals: Vec<f32> = (0..37 * 64).map(|i| ((i * 7919) % 201) as f32 * 0.01 - 1.0).collect();
+    let f32_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let q8 = crate::backend::cpu::quantize_q8_0(&vals);
+    write_gguf(src, 3, &[], &[
+        ("w.f32".to_string(), DType::F32, vec![64, 37], f32_bytes),
+        ("w.q8".to_string(), DType::Q8_0, vec![64, 37], q8),
+    ])
+    .unwrap();
+
+    let g = Gguf::open(src).unwrap();
+    let mut image = Image(&g.bytes);
+    for t in logical_tensors(false, g.data_start, &g.tensors) {
+        let loaded = Tensor::load(&g, g.tensor(&t.name).unwrap()).unwrap();
+        let want: Vec<u8> = (0..loaded.rows)
+            .flat_map(|r| loaded.row_f32(r))
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        let mut small = Vec::new();
+        let n = write_decoded(&mut image, &t, DType::F32, 128, &mut small).unwrap();
+        assert_eq!(n, small.len());
+        assert_eq!(small, want, "`{}` differs when decoded 2 rows per step", t.name);
+
+        let mut whole = Vec::new();
+        write_decoded(&mut image, &t, DType::F32, CHUNK_VALUES, &mut whole).unwrap();
+        assert_eq!(whole, want, "`{}` differs when decoded in one step", t.name);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quf_pair_unpacks_to_the_sum_of_its_two_streams() {
+    use crate::gguf::DType;
+    use crate::quf::{build_with, write_gguf, DecompileDtype, Target};
+    use crate::tensor::{Quf, Tensor};
+    use crate::unpack::{unpack, Mode};
+
+    let dir = std::env::temp_dir().join(format!("llz-quf-unpack-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("in.gguf");
+    let src = src.to_str().unwrap();
+    let quf = dir.join("model.quf");
+    let quf = quf.to_str().unwrap();
+
+    let vals: Vec<f32> = (0..4 * 64).map(|i| ((i * 37) % 101) as f32 * 0.02 - 1.0).collect();
+    let norm: Vec<f32> = (0..64).map(|i| 1.0 + i as f32 * 0.001).collect();
+    let f32_of = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    write_gguf(src, 3, &[], &[
+        ("blk.w".to_string(), DType::F32, vec![64, 4], f32_of(&vals)),
+        ("norm".to_string(), DType::F32, vec![64], f32_of(&norm)),
+    ])
+    .unwrap();
+    build_with(src, quf, Target::Pair(Quf::Q6), &[]).unwrap();
+
+    let out = dir.join("decoded");
+    unpack(quf, out.to_str().unwrap(), Mode::Decoded(DecompileDtype::F32)).unwrap();
+
+    // Reference: both streams read by the in-memory loader and added row by row.
+    let g = Gguf::open(quf).unwrap();
+    let base = Tensor::load(&g, g.tensor("blk.w.quf.base").unwrap()).unwrap();
+    let res = Tensor::load(&g, g.tensor("blk.w.quf.res").unwrap()).unwrap();
+    let mut sum = Vec::new();
+    for r in 0..base.rows {
+        for (b, x) in base.row_f32(r).into_iter().zip(res.row_f32(r)) {
+            sum.push(b + x);
+        }
+    }
+    let want: Vec<u8> = sum.iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(std::fs::read(out.join("blk.w.f32")).unwrap(), want);
+
+    // The residual is applied: the pair is closer to the source than the base stream alone.
+    let decoded: Vec<f32> = want.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let base_only: Vec<f32> = (0..base.rows).flat_map(|r| base.row_f32(r)).collect();
+    let err = |xs: &[f32]| xs.iter().zip(&vals).map(|(a, b)| (a - b).abs()).sum::<f32>();
+    assert!(err(&decoded) < err(&base_only) / 2.0, "pair error {} vs base {}", err(&decoded), err(&base_only));
+
+    // A plain tensor in the same file is copied exactly, and the manifest says where each came from.
+    assert_eq!(std::fs::read(out.join("norm.f32")).unwrap(), f32_of(&norm));
+    let manifest = Json::parse(&std::fs::read_to_string(out.join("manifest.json")).unwrap()).unwrap();
+    let entries = manifest.get("tensors").and_then(|v| v.as_arr()).unwrap();
+    let kind = |name: &str| {
+        entries
+            .iter()
+            .find(|e| e.get("name").and_then(|v| v.as_str()) == Some(name))
+            .and_then(|e| e.get("type").and_then(|v| v.as_str()))
+            .map(str::to_string)
+    };
+    assert_eq!(kind("blk.w").as_deref(), Some("quf"));
+    assert_eq!(kind("norm").as_deref(), Some("f32"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn header_parses_from_its_prefix_and_checks_data_against_the_file_length() {
+    use crate::gguf::{DType, Header};
+    use crate::quf::write_gguf;
+
+    let dir = std::env::temp_dir().join(format!("llz-prefix-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("in.gguf");
+    let src = src.to_str().unwrap();
+    let bytes: Vec<u8> = (0..64).flat_map(|i| (i as f32).to_le_bytes()).collect();
+    write_gguf(src, 3, &[], &[("w".to_string(), DType::F32, vec![32, 2], bytes)]).unwrap();
+
+    let file = std::fs::read(src).unwrap();
+    let len = file.len() as u64;
+    let whole = Header::parse(&file, len).unwrap();
+    let prefix = &file[..whole.data_start];
+
+    // The header comes out the same from the prefix alone, without the tensor data.
+    let from_prefix = Header::parse(prefix, len).expect("header parses from its prefix");
+    assert_eq!(from_prefix.data_start, whole.data_start);
+    assert_eq!(from_prefix.tensors.len(), 1);
+    assert_eq!(from_prefix.tensors[0].name, "w");
+
+    // The data is checked against the file's length, not the prefix's.
+    let err = Header::parse(prefix, whole.data_start as u64 + 1).err().expect("short file is refused");
+    assert!(err.contains("but the file is"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn decoding_refuses_a_row_wider_than_the_decode_buffers() {
+    use crate::gguf::DType;
+    use crate::stream::{check_decodable, LogicalTensor, Stream, MAX_ROW_VALUES};
+
+    let stream = |cols| Stream { dtype: DType::F32, rows: 1, cols, at: 0 };
+    let wide = LogicalTensor { name: "wide".to_string(), dims: vec![], base: stream(MAX_ROW_VALUES + 1), res: None };
+    let err = check_decodable(&wide, DType::F16).unwrap_err();
+    assert!(err.contains("limited to"), "{err}");
+    // Copying the stored bytes decodes nothing, so the same tensor is fine as f32.
+    check_decodable(&wide, DType::F32).expect("a copy needs no row buffer");
+}
+
+#[test]
+fn unpack_refuses_an_undecodable_tensor_before_it_writes_anything() {
+    use crate::gguf::DType;
+    use crate::quf::{write_gguf, DecompileDtype};
+    use crate::unpack::{unpack, Mode};
+
+    let dir = std::env::temp_dir().join(format!("llz-unpack-refuse-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("in.gguf");
+    let src = src.to_str().unwrap();
+    let f32_bytes: Vec<u8> = (0..32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+    write_gguf(src, 3, &[], &[
+        ("ok".to_string(), DType::F32, vec![32u64], f32_bytes),
+        // Q4_1 is a real GGUF type this build does not decode.
+        ("q41".to_string(), DType::Q4_1, vec![32u64], vec![0u8; 20]),
+    ])
+    .unwrap();
+
+    let out = dir.join("out");
+    let err = match unpack(src, out.to_str().unwrap(), Mode::Decoded(DecompileDtype::F32)) {
+        Ok(_) => panic!("an undecodable tensor must be refused"),
+        Err(e) => e,
+    };
+    assert!(err.contains("does not decode yet"), "{err}");
+    assert!(!out.exists(), "a refused unpack must not leave a directory behind");
+
+    // Native mode copies the stored bytes, so the same file unpacks.
+    unpack(src, out.to_str().unwrap(), Mode::Native).unwrap();
+    assert_eq!(std::fs::read(out.join("q41.bin")).unwrap(), vec![0u8; 20]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ------------------------------------------------------------ run chaining
 
 fn argv(s: &[&str]) -> Vec<String> {
