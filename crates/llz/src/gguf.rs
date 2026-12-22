@@ -1,6 +1,7 @@
 //! Minimal GGUF reader (versions 2 and 3), the container format llama.cpp uses.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 /// QUF containers: the project's own file type. It keeps GGUF's metadata
@@ -577,7 +578,9 @@ pub struct Gguf {
     pub kv_end: usize,
     pub data_start: usize,
     pub alignment: usize,
-    pub bytes: Vec<u8>,
+    /// The whole file image. Shared, so a loaded tensor can view its bytes in
+    /// place instead of copying them out.
+    pub bytes: Arc<Vec<u8>>,
 }
 
 impl Gguf {
@@ -657,7 +660,7 @@ impl Gguf {
         }
 
         let cursor_pos = c.pos;
-        let mut g = Gguf { version, quf: None, kv, tensors, kv_end, data_start: 0, alignment: 32, bytes };
+        let mut g = Gguf { version, quf: None, kv, tensors, kv_end, data_start: 0, alignment: 32, bytes: Arc::new(bytes) };
         Gguf::finish_layout(&mut g, cursor_pos)?;
         Ok(g)
     }
@@ -811,7 +814,7 @@ impl Gguf {
         }
 
         let cursor_pos = c.pos;
-        let mut g = Gguf { version: 3, quf: Some(scheme), kv, tensors, kv_end, data_start: 0, alignment: 32, bytes };
+        let mut g = Gguf { version: 3, quf: Some(scheme), kv, tensors, kv_end, data_start: 0, alignment: 32, bytes: Arc::new(bytes) };
         Gguf::finish_layout(&mut g, cursor_pos)?;
         Ok(g)
     }
@@ -836,11 +839,23 @@ impl Gguf {
         self.tensors.iter().find(|t| t.name == name)
     }
 
-    /// Raw bytes of one tensor, sliced out of the mapped image.
-    pub fn tensor_bytes(&self, info: &TensorInfo) -> &[u8] {
+    /// Offset and length of one tensor in the file image. `validate_layout` has
+    /// already proved the range lies inside the image.
+    fn tensor_span(&self, info: &TensorInfo) -> (usize, usize) {
         let start = self.data_start + info.offset as usize;
-        let len = info.dtype.row_bytes(info.cols()) * info.rows();
+        (start, info.dtype.row_bytes(info.cols()) * info.rows())
+    }
+
+    /// Raw bytes of one tensor, sliced out of the file image.
+    pub fn tensor_bytes(&self, info: &TensorInfo) -> &[u8] {
+        let (start, len) = self.tensor_span(info);
         &self.bytes[start..start + len]
+    }
+
+    /// One tensor's bytes as a view of the shared image: no copy is made.
+    pub fn tensor_view(&self, info: &TensorInfo) -> crate::tensor::Bytes {
+        let (start, len) = self.tensor_span(info);
+        crate::tensor::Bytes::view(&self.bytes, start, len)
     }
 
     pub fn arch(&self) -> &str {

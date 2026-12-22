@@ -69,8 +69,8 @@ pub fn quf_kernels_sized(threads: usize, rows: usize, cols: usize) -> Vec<Kernel
         cols,
         w: Weight::Quf {
             scheme: Quf::Q12R,
-            base: Box::new(Weight::Q4_0(base)),
-            res: Box::new(Weight::Q8_0(res)),
+            base: Box::new(Weight::Q4_0(base.into())),
+            res: Box::new(Weight::Q8_0(res.into())),
         },
     };
     let flops = 2.0 * (rows as f64) * (cols as f64);
@@ -116,7 +116,7 @@ pub fn kernels_sized(threads: usize, with_gpu: bool, rows: usize, cols: usize) -
     let wf: Vec<f32> = (0..rows * cols).map(|_| rng(&mut seed)).collect();
     let x: Vec<f32> = (0..cols).map(|_| rng(&mut seed)).collect();
     let q4 = quantize_q4_0(&wf);
-    let t = Tensor { name: "bench".into(), rows, cols, w: Weight::Q4_0(q4.clone()) };
+    let t = Tensor { name: "bench".into(), rows, cols, w: Weight::Q4_0(q4.clone().into()) };
 
     let flops = 2.0 * (rows as f64) * (cols as f64);
     let mut out = Vec::new();

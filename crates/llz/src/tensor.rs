@@ -1,7 +1,41 @@
 //! Weight storage. Quantized formats keep their blocks exactly as GGUF stores
 //! them so the Zig kernels can consume them in place.
 
+use std::ops::Deref;
+use std::sync::Arc;
+
 use crate::gguf::{DType, Gguf, TensorInfo};
+
+/// A byte range of a shared file image. A model's block-format weights all view
+/// the one buffer the file was read into, so loading copies no tensor data.
+#[derive(Clone)]
+pub struct Bytes {
+    buf: Arc<Vec<u8>>,
+    off: usize,
+    len: usize,
+}
+
+impl Bytes {
+    /// The `len` bytes at `off` of `buf`. The range must lie inside `buf`.
+    pub fn view(buf: &Arc<Vec<u8>>, off: usize, len: usize) -> Bytes {
+        assert!(off.checked_add(len).is_some_and(|end| end <= buf.len()), "tensor bytes outside the file image");
+        Bytes { buf: Arc::clone(buf), off, len }
+    }
+}
+
+impl From<Vec<u8>> for Bytes {
+    fn from(v: Vec<u8>) -> Bytes {
+        let len = v.len();
+        Bytes { buf: Arc::new(v), off: 0, len }
+    }
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.off..self.off + self.len]
+    }
+}
 
 /// The six QUF pairs. The name counts nominal weight bits: Q8+Q4 is QUF12, and
 /// the trailing `R` swaps which stage is the base.
@@ -101,14 +135,14 @@ impl Quf {
 #[derive(Clone)]
 pub enum Weight {
     F32(Vec<f32>),
-    F16(Vec<u8>),
-    Q4_0(Vec<u8>),
-    Q8_0(Vec<u8>),
-    Q2_0(Vec<u8>),
-    Q3_0(Vec<u8>),
+    F16(Bytes),
+    Q4_0(Bytes),
+    Q8_0(Bytes),
+    Q2_0(Bytes),
+    Q3_0(Bytes),
     /// A K-quant or IQ block format (`dtype` says which). Q2_K..Q6_K run in the Zig
     /// kernels; the IQ quants and Q8_K are decoded and multiplied in Rust.
-    K(DType, Vec<u8>),
+    K(DType, Bytes),
     /// A base stream plus the residual stream that refines it.
     Quf { scheme: Quf, base: Box<Weight>, res: Box<Weight> },
 }
@@ -173,7 +207,7 @@ impl Tensor {
                 info.dtype.name()
             ));
         }
-        let raw = g.tensor_bytes(info);
+        let raw = g.tensor_view(info);
         let cols = info.cols();
         let rows = info.rows();
         let expected = info.dtype.row_bytes(cols) * rows;
@@ -186,12 +220,12 @@ impl Tensor {
                     .map(|b| f32::from_le_bytes(*b))
                     .collect(),
             ),
-            DType::F16 => Weight::F16(raw.to_vec()),
-            DType::Q4_0 => Weight::Q4_0(raw.to_vec()),
-            DType::Q8_0 => Weight::Q8_0(raw.to_vec()),
-            DType::Q2_0 => Weight::Q2_0(raw.to_vec()),
-            DType::Q3_0 => Weight::Q3_0(raw.to_vec()),
-            d if d.is_k() || d.decoded_in_rust() => Weight::K(d, raw.to_vec()),
+            DType::F16 => Weight::F16(raw),
+            DType::Q4_0 => Weight::Q4_0(raw),
+            DType::Q8_0 => Weight::Q8_0(raw),
+            DType::Q2_0 => Weight::Q2_0(raw),
+            DType::Q3_0 => Weight::Q3_0(raw),
+            d if d.is_k() || d.decoded_in_rust() => Weight::K(d, raw),
             _ => unreachable!(),
         };
         Ok(Tensor { name: info.name.clone(), rows, cols, w })

@@ -498,7 +498,7 @@ mod tests {
         let xf = decode_q8(&xq, k);
         for dtype in [DType::IQ4XS, DType::IQ2XXS, DType::IQ1S, DType::IQ3S, DType::IQ4NL, DType::Q8K] {
             let raw = fill_finite(dtype, 0x1234_5678, rows * dtype.row_bytes(k));
-            let t = Tensor { name: "t".into(), rows, cols: k, w: Weight::K(dtype, raw) };
+            let t = Tensor { name: "t".into(), rows, cols: k, w: Weight::K(dtype, raw.into()) };
             let mut got = vec![0f32; rows];
             cpu.gemv_prepared(&t, &xq, &mut got);
             let mut want = vec![0f32; rows];
