@@ -13,10 +13,13 @@
 //!   - POST bodies must be application/json, which a cross-site page cannot send
 //!     without a preflight this server never answers;
 //!   - headers, bodies and prompts are size-capped, and chunked bodies are refused
-//!     rather than parsed;
+//!     rather than parsed; a whole request must arrive within 30 seconds, because
+//!     the one accept loop would otherwise belong to whichever client trickles
+//!     bytes slowest;
 //!   - an optional bearer key (`LLZ_API_KEY`, not a flag: argv is visible to other
 //!     users) is compared in constant time. `GET /health` is exempt: it reveals
 //!     nothing but "ok", and the Host and Origin checks still apply to it.
+//!
 //! One request runs at a time, because the runner owns the KV cache. Each request
 //! starts from an empty cache; prompts are not reused across requests.
 
@@ -35,8 +38,16 @@ const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Completion length when the request does not give one (still capped by context).
 const DEFAULT_MAX_TOKENS: usize = 256;
+/// Longest a single read may wait for the client.
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest a whole request may take to arrive, headers and body together. The read
+/// timeout bounds each read, not the request: a client sending one byte every few
+/// seconds would otherwise hold the one accept loop for as long as it liked.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Stop sequences per request, and the longest one in bytes.
+const MAX_STOPS: usize = 4;
+const MAX_STOP_BYTES: usize = 64;
 
 /// The chat templates the server renders itself.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -133,8 +144,22 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+/// One read from the client. Refused once the request has used up its time, and a
+/// read that times out is a 408 rather than a malformed request.
+fn read_some<R: Read>(conn: &mut R, buf: &mut [u8], started: Instant, what: &str) -> Result<usize, ApiError> {
+    if started.elapsed() >= REQUEST_DEADLINE {
+        return Err(refuse(408, "the request took too long to arrive"));
+    }
+    conn.read(buf).map_err(|e| match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => refuse(408, "the request took too long to arrive"),
+        _ => bad(format!("could not read the {what}")),
+    })
+}
+
 /// Read one request. Every failure is a `Result` the caller answers; nothing panics.
-fn read_request<R: Read>(conn: &mut R) -> Result<Request, ApiError> {
+/// `started` is when the connection was accepted; the whole request must arrive
+/// within [`REQUEST_DEADLINE`] of it.
+fn read_request<R: Read>(conn: &mut R, started: Instant) -> Result<Request, ApiError> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     let head_end = loop {
@@ -144,7 +169,7 @@ fn read_request<R: Read>(conn: &mut R) -> Result<Request, ApiError> {
         if buf.len() > MAX_HEAD_BYTES {
             return Err(refuse(431, "request headers are too large"));
         }
-        let n = conn.read(&mut chunk).map_err(|_| bad("could not read the request"))?;
+        let n = read_some(conn, &mut chunk, started, "request")?;
         if n == 0 {
             return Err(bad("connection closed before the request was complete"));
         }
@@ -177,7 +202,14 @@ fn read_request<R: Read>(conn: &mut R) -> Result<Request, ApiError> {
     if headers.iter().any(|(k, _)| k == "transfer-encoding") {
         return Err(refuse(501, "chunked request bodies are not supported; send Content-Length"));
     }
+    // RFC 9112: a request with two Host headers is malformed, and the Host check
+    // below reads only the first one.
+    if headers.iter().filter(|(k, _)| k == "host").count() > 1 {
+        return Err(bad("more than one Host header"));
+    }
     // Two Content-Length headers that disagree are how request smuggling works; refuse both.
+    // The value is 1*DIGIT by RFC 9110; `+5` or `0x10` is refused, not read as a number a
+    // proxy in front of this server might read differently.
     let mut lengths = headers.iter().filter(|(k, _)| k == "content-length").map(|(_, v)| v.as_str());
     let content_length = match lengths.next() {
         None => 0,
@@ -185,7 +217,11 @@ fn read_request<R: Read>(conn: &mut R) -> Result<Request, ApiError> {
             if lengths.any(|other| other != first) {
                 return Err(bad("conflicting Content-Length headers"));
             }
-            first.parse::<usize>().map_err(|_| bad("Content-Length is not a number"))?
+            if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad("Content-Length must be a plain decimal number"));
+            }
+            // A value too large for a usize is certainly too large to accept.
+            first.parse::<usize>().unwrap_or(usize::MAX)
         }
     };
     if content_length > MAX_BODY_BYTES {
@@ -195,7 +231,7 @@ fn read_request<R: Read>(conn: &mut R) -> Result<Request, ApiError> {
     let mut body: Vec<u8> = buf[head_end + 4..].to_vec();
     body.truncate(content_length);
     while body.len() < content_length {
-        let n = conn.read(&mut chunk).map_err(|_| bad("could not read the request body"))?;
+        let n = read_some(conn, &mut chunk, started, "request body")?;
         if n == 0 {
             return Err(bad("connection closed before the body was complete"));
         }
@@ -305,12 +341,84 @@ fn single_token(tok: &Tokenizer, text: &str) -> Option<u32> {
     (ids.len() == 1).then(|| ids[0])
 }
 
+/// The `stop` parameter: one string, or an array of up to [`MAX_STOPS`] non-empty
+/// strings. Absent or null means none.
+fn parse_stops(body: &Json) -> Result<Vec<String>, ApiError> {
+    const SHAPE: &str = "`stop` must be a string or an array of strings";
+    let items: Vec<&str> = match body.get("stop") {
+        None | Some(Json::Null) => return Ok(Vec::new()),
+        Some(Json::Str(one)) => vec![one.as_str()],
+        Some(Json::Arr(many)) => many
+            .iter()
+            .map(|v| v.as_str().ok_or_else(|| bad(SHAPE)))
+            .collect::<Result<Vec<&str>, ApiError>>()?,
+        Some(_) => return Err(bad(SHAPE)),
+    };
+    if items.len() > MAX_STOPS {
+        return Err(bad(format!("at most {MAX_STOPS} stop sequences are accepted")));
+    }
+    if items.iter().any(|s| s.is_empty() || s.len() > MAX_STOP_BYTES) {
+        return Err(bad(format!("each stop sequence must be 1 to {MAX_STOP_BYTES} bytes")));
+    }
+    Ok(items.into_iter().map(str::to_string).collect())
+}
+
+/// Cuts generated text at the first stop sequence. Text that could still grow into
+/// one is held back, so a streamed reply never shows the client what is about to be cut.
+#[derive(Default)]
+struct StopMatcher {
+    stops: Vec<String>,
+    held: String,
+    /// Set once a stop sequence has appeared; nothing after it is returned.
+    hit: bool,
+}
+
+impl StopMatcher {
+    fn new(stops: Vec<String>) -> StopMatcher {
+        StopMatcher { stops, held: String::new(), hit: false }
+    }
+
+    /// Add generated text and return the part that is now safe to send.
+    fn push(&mut self, piece: &str) -> String {
+        if self.hit {
+            return String::new();
+        }
+        self.held.push_str(piece);
+        let first = self.stops.iter().filter_map(|stop| self.held.find(stop.as_str())).min();
+        if let Some(at) = first {
+            self.hit = true;
+            let safe = self.held[..at].to_string();
+            self.held.clear();
+            return safe;
+        }
+        let keep = self.stops.iter().map(|stop| partial_suffix(&self.held, stop)).max().unwrap_or(0);
+        let cut = self.held.len() - keep;
+        let safe = self.held[..cut].to_string();
+        self.held.drain(..cut);
+        safe
+    }
+
+    /// The text still held back once generation has ended without a stop sequence.
+    fn finish(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+}
+
+/// The length of the longest suffix of `text` that is a proper prefix of `stop`: the
+/// part that may be the start of a stop sequence whose end has not arrived yet.
+fn partial_suffix(text: &str, stop: &str) -> usize {
+    (1..stop.len().min(text.len() + 1))
+        .rev()
+        .find(|&n| stop.is_char_boundary(n) && text.ends_with(&stop[..n]))
+        .unwrap_or(0)
+}
+
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 fn send_event<S: Write>(conn: &mut S, payload: &Json) -> io::Result<()> {
-    let line = payload.stringify(0).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let line = payload.stringify(0).map_err(io::Error::other)?;
     conn.write_all(b"data: ")?;
     conn.write_all(line.as_bytes())?;
     conn.write_all(b"\n\n")?;
@@ -342,7 +450,8 @@ fn frame(chat: bool, id: &str, created: u64, model: &str, piece: &str, finish: O
 }
 
 /// A complete, non-streamed response.
-fn full_response(chat: bool, id: &str, created: u64, model: &str, text: &str, finish: &str, prompt: usize, completion: usize) -> Json {
+/// `usage` is (prompt tokens, completion tokens).
+fn full_response(chat: bool, id: &str, created: u64, model: &str, text: &str, finish: &str, usage: (usize, usize)) -> Json {
     let choice = if chat {
         obj(vec![
             ("index", num(0.0)),
@@ -366,9 +475,9 @@ fn full_response(chat: bool, id: &str, created: u64, model: &str, text: &str, fi
         (
             "usage",
             obj(vec![
-                ("prompt_tokens", num(prompt as f64)),
-                ("completion_tokens", num(completion as f64)),
-                ("total_tokens", num((prompt + completion) as f64)),
+                ("prompt_tokens", num(usage.0 as f64)),
+                ("completion_tokens", num(usage.1 as f64)),
+                ("total_tokens", num((usage.0 + usage.1) as f64)),
             ]),
         ),
     ])
@@ -411,7 +520,12 @@ fn completions<S: Write>(
     }
     let room = (n_ctx - ids.len()) as u64;
 
-    let max_tokens = opt_uint(&body, "max_tokens", room.min(DEFAULT_MAX_TOKENS as u64), 1, room)?;
+    // `max_completion_tokens` is the name newer OpenAI clients send; `max_tokens` wins if both appear.
+    let max_key = match body.get("max_tokens") {
+        None | Some(Json::Null) if body.get("max_completion_tokens").is_some() => "max_completion_tokens",
+        _ => "max_tokens",
+    };
+    let max_tokens = opt_uint(&body, max_key, room.min(DEFAULT_MAX_TOKENS as u64), 1, room)?;
     let temperature = opt_num(&body, "temperature", 0.8, 0.0, 2.0)?;
     let top_p = opt_num(&body, "top_p", 0.95, 0.01, 1.0)?;
     let top_k = opt_uint(&body, "top_k", 40, 1, 1000)?;
@@ -422,6 +536,7 @@ fn completions<S: Write>(
         Some(Json::Bool(b)) => *b,
         Some(_) => return Err(bad("`stream` must be true or false")),
     };
+    let stops = parse_stops(&body)?;
 
     let params = GenParams {
         max_tokens: max_tokens as usize,
@@ -439,7 +554,9 @@ fn completions<S: Write>(
         SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
     );
     let gone = Cell::new(false);
+    let stopped = Cell::new(false);
     let mut utf8 = Utf8Stream::default();
+    let mut matcher = StopMatcher::new(stops);
     let mut text = String::new();
     if stream {
         let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
@@ -454,9 +571,13 @@ fn completions<S: Write>(
     let (out, _) = runner.generate_until(
         &ids,
         &params,
-        |t| gone.get() || Some(t) == end_id,
+        |t| gone.get() || stopped.get() || Some(t) == end_id,
         |t| {
-            let piece = utf8.push(&tok.decode_bytes(&[t], false));
+            let raw = utf8.push(&tok.decode_bytes(&[t], false));
+            let piece = matcher.push(&raw);
+            if matcher.hit {
+                stopped.set(true);
+            }
             if piece.is_empty() {
                 return;
             }
@@ -470,8 +591,11 @@ fn completions<S: Write>(
         },
     );
 
-    let finish = if out.len() >= params.max_tokens { "length" } else { "stop" };
-    let tail = utf8.finish();
+    let finish = if !stopped.get() && out.len() >= params.max_tokens { "length" } else { "stop" };
+    // What the decoder and the matcher still hold: an incomplete UTF-8 tail, and any
+    // text kept back as a possible start of a stop sequence that never completed.
+    let mut tail = matcher.push(&utf8.finish());
+    tail.push_str(&matcher.finish());
     if stream {
         if !gone.get() {
             if !tail.is_empty() {
@@ -483,7 +607,7 @@ fn completions<S: Write>(
         }
     } else {
         text.push_str(&tail);
-        let json = full_response(chat, &id, created, &cfg.model_id, &text, finish, ids.len(), out.len());
+        let json = full_response(chat, &id, created, &cfg.model_id, &text, finish, (ids.len(), out.len()));
         let _ = respond_json(conn, 200, &json);
     }
     Ok(out.len())
@@ -497,6 +621,7 @@ fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
@@ -582,7 +707,7 @@ fn dispatch<S: Write>(
 /// Serve one request on one connection, then close it.
 pub fn handle<S: Read + Write>(conn: &mut S, runner: &mut Runner, tok: &Tokenizer, cfg: &ServeConfig) {
     let started = Instant::now();
-    let req = match read_request(conn) {
+    let req = match read_request(conn, started) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("llz serve: refused a malformed request ({})", e.status);
@@ -613,6 +738,9 @@ pub fn run(addr: SocketAddr, mut runner: Runner, tok: Tokenizer, cfg: ServeConfi
         if cfg.chat.is_some() { "on" } else { "off" },
         if cfg.api_key.is_some() { "required" } else { "off" },
     );
+    if cfg.api_key.is_none() {
+        eprintln!("llz serve: no LLZ_API_KEY is set, so any process on this machine can call this server");
+    }
     for conn in listener.incoming() {
         let mut conn = match conn {
             Ok(c) => c,
@@ -696,7 +824,123 @@ mod tests {
     }
 
     fn parse_request(raw: &str) -> Result<Request, ApiError> {
-        read_request(&mut Cursor::new(raw.as_bytes().to_vec()))
+        read_request(&mut Cursor::new(raw.as_bytes().to_vec()), Instant::now())
+    }
+
+    #[test]
+    fn a_request_that_arrives_too_slowly_is_refused_with_408() {
+        // Accepted before the deadline began: the first read is already out of time.
+        let accepted = Instant::now()
+            .checked_sub(REQUEST_DEADLINE + Duration::from_secs(1))
+            .expect("the machine has been up longer than the deadline");
+        let raw = get("/health", "127.0.0.1");
+        let err = read_request(&mut Cursor::new(raw.into_bytes()), accepted).err();
+        assert_eq!(err.map(|e| e.status), Some(408));
+    }
+
+    #[test]
+    fn content_length_is_plain_digits_and_huge_values_are_413() {
+        let signed = "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: +2\r\n\r\nab";
+        assert_eq!(parse_request(signed).err().map(|e| e.status), Some(400));
+        let hex = "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0x2\r\n\r\nab";
+        assert_eq!(parse_request(hex).err().map(|e| e.status), Some(400));
+        let huge = "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999999999999999999999\r\n\r\n";
+        assert_eq!(parse_request(huge).err().map(|e| e.status), Some(413));
+    }
+
+    #[test]
+    fn a_second_host_header_is_refused() {
+        // The Host check reads one value; two of them is a request to refuse, not to guess at.
+        let two = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example\r\n\r\n";
+        assert_eq!(parse_request(two).err().map(|e| e.status), Some(400));
+    }
+
+    #[test]
+    fn stop_sequences_are_checked_for_shape_and_size() {
+        let parse = |body: &str| parse_stops(&Json::parse(body).expect("test body is JSON"));
+        assert_eq!(parse("{}").expect("absent is fine"), Vec::<String>::new());
+        assert_eq!(parse("{\"stop\":null}").expect("null is fine"), Vec::<String>::new());
+        assert_eq!(parse("{\"stop\":\"\\n\"}").expect("one string"), vec!["\n".to_string()]);
+        assert_eq!(parse("{\"stop\":[\"a\",\"b\"]}").expect("two strings").len(), 2);
+        let too_long = format!("{{\"stop\":\"{}\"}}", "x".repeat(MAX_STOP_BYTES + 1));
+        for bad in [
+            "{\"stop\":5}",
+            "{\"stop\":[1]}",
+            "{\"stop\":[\"\"]}",
+            "{\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}",
+            too_long.as_str(),
+        ] {
+            assert_eq!(parse(bad).err().map(|e| e.status), Some(400), "{bad}");
+        }
+    }
+
+    #[test]
+    fn stop_matcher_cuts_at_the_first_sequence_and_holds_back_partial_matches() {
+        // A possible start of "END" is held until the next piece settles it.
+        let mut m = StopMatcher::new(vec!["END".to_string()]);
+        assert_eq!(m.push("Hello E"), "Hello ");
+        assert!(!m.hit);
+        assert_eq!(m.push("ND! later"), "");
+        assert!(m.hit);
+        assert_eq!(m.push("more"), "", "nothing after the stop is ever sent");
+        assert_eq!(m.finish(), "");
+
+        // A partial match that turns out not to be one is released in full.
+        let mut m = StopMatcher::new(vec!["END".to_string()]);
+        assert_eq!(m.push("EN"), "");
+        assert_eq!(m.push("X"), "ENX");
+        assert!(!m.hit);
+
+        // A stop split across three pieces, and a multi-byte stop split mid-character.
+        let mut m = StopMatcher::new(vec!["</s>".to_string()]);
+        assert_eq!(m.push("a<"), "a");
+        assert_eq!(m.push("/"), "");
+        assert_eq!(m.push("s>b"), "");
+        assert!(m.hit);
+        let mut m = StopMatcher::new(vec!["é!".to_string()]);
+        assert_eq!(m.push("café"), "caf");
+        assert_eq!(m.push("!"), "");
+        assert!(m.hit);
+
+        // Several stops: the earliest in the text wins, whichever is listed first.
+        let mut m = StopMatcher::new(vec!["two".to_string(), "one".to_string()]);
+        assert_eq!(m.push("one two"), "");
+        assert!(m.hit);
+        let mut m = StopMatcher::new(vec!["two".to_string(), "one".to_string()]);
+        assert_eq!(m.push("ab one"), "ab ");
+    }
+
+    #[test]
+    fn completions_stop_at_a_sequence_and_report_it() {
+        let base = cfg(None, None);
+        let plain = "{\"prompt\":\"The capital\",\"max_tokens\":12,\"temperature\":0}";
+        let (_, reply) = exchange(&post("/v1/completions", "127.0.0.1", plain), &base);
+        let full = Json::parse(&reply)
+            .ok()
+            .and_then(|j| j.get("choices").and_then(|c| c.as_arr()).and_then(|c| c.first()).and_then(|c| c.get("text")).and_then(|t| t.as_str()).map(str::to_string))
+            .expect("the unstopped reply has text");
+        let needle: String = full.chars().skip(2).take(3).collect();
+        assert!(!needle.is_empty(), "the fixture must produce text to cut, got {full:?}");
+        let cut = full.find(&needle).expect("needle was taken from the text");
+        let body = format!("{{\"prompt\":\"The capital\",\"max_tokens\":12,\"temperature\":0,\"stop\":[\"{needle}\"]}}");
+        let (status, reply) = exchange(&post("/v1/completions", "127.0.0.1", &body), &base);
+        assert!(status.contains(" 200 "), "{status} {reply}");
+        let json = Json::parse(&reply).expect("reply is JSON");
+        let choice = json.get("choices").and_then(|c| c.as_arr()).and_then(|c| c.first()).expect("one choice");
+        assert_eq!(choice.get("text").and_then(|t| t.as_str()), Some(&full[..cut]));
+        assert_eq!(choice.get("finish_reason").and_then(|t| t.as_str()), Some("stop"));
+    }
+
+    #[test]
+    fn max_completion_tokens_is_honoured_when_max_tokens_is_absent() {
+        let body = "{\"prompt\":\"The capital\",\"max_completion_tokens\":3,\"temperature\":0}";
+        let (status, reply) = exchange(&post("/v1/completions", "127.0.0.1", body), &cfg(None, None));
+        assert!(status.contains(" 200 "), "{status} {reply}");
+        let used = Json::parse(&reply)
+            .ok()
+            .and_then(|j| j.get("usage").and_then(|u| u.get("completion_tokens")).and_then(|v| v.as_usize()))
+            .unwrap_or(99);
+        assert!(used <= 3, "max_completion_tokens was 3, got {used}");
     }
 
     #[test]

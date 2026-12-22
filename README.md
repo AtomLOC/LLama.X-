@@ -211,6 +211,29 @@ The only C is `c/llz_kernels.h`, the ABI contract shared by all three languages,
 `c/abi_check.c`, which catches signature drift between the Zig exports and the Rust
 bindings. No C or C++ touches compute, parsing, scheduling or glue.
 
+## Serving over HTTP
+
+`llz serve` puts one loaded model behind an OpenAI-compatible API on loopback:
+
+```bash
+build/llz.exe serve models/qwen3-1.7b-q8_0.gguf --port 8080
+
+curl -s http://127.0.0.1:8080/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt": "The capital of France is", "max_tokens": 16, "stop": ["."]}'
+```
+
+`GET /health`, `GET /v1/models`, `POST /v1/completions` and `POST /v1/chat/completions`
+are served, with `"stream": true` for server-sent events. `stop` takes up to four
+strings, and `max_completion_tokens` is accepted for `max_tokens`. Chat needs a GGUF
+whose template is ChatML or Llama 3.
+
+The server is for the machine it runs on. It listens on loopback only, refuses any
+request carrying an `Origin` header, checks `Host`, and gives each request 30 seconds
+to arrive. Set `LLZ_API_KEY` to require `Authorization: Bearer <key>` on every route
+except `/health`; without it, any local process can call the server. There is no TLS,
+and requests run one at a time. [SECURITY.md](SECURITY.md) has the threat model.
+
 ## Limitations
 
 - **Byte-level tokenizer coverage is partial.** For `gpt2`-type vocabularies it
@@ -229,7 +252,8 @@ bindings. No C or C++ touches compute, parsing, scheduling or glue.
 - **No `mmap`.** A model costs its file size in RAM.
 - **The iGPU and NPU do not execute the graph.** iGPU kernels are verified kernels,
   not an offload path; the NPU is inventoried only.
-- No grammar-constrained sampling, LoRA, speculative decoding or multimodal input.
+- No grammar-constrained sampling, LoRA or multimodal input. `--draft` speculative
+  decoding is implemented, and `build.sh` checks that it matches plain greedy output.
 
 ## Layout
 

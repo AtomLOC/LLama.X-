@@ -3,6 +3,7 @@
 
 use crate::gguf::DType;
 use crate::tensor::{Quf, Tensor, Weight};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -144,43 +145,61 @@ mod ffi {
     }
 }
 
+/// Bytes that `values` f32 values occupy as whole 32-value blocks of `dtype`. Every
+/// block kernel reads or writes exactly this many bytes, so the buffer is sized and
+/// checked against it before the call.
+fn block_span(values: usize, dtype: DType) -> usize {
+    assert!(values.is_multiple_of(32), "{} needs whole 32-value blocks, got {values} values", dtype.name());
+    values / 32 * block_bytes(dtype)
+}
+
+/// Refuses a dequantize source shorter than the blocks that `out_values` values need.
+fn dequant_source(src: &[u8], out_values: usize, dtype: DType) {
+    let need = block_span(out_values, dtype);
+    assert!(src.len() >= need, "{} source has {} bytes, needs {need} for {out_values} values", dtype.name(), src.len());
+}
+
 pub fn quantize_q4_0(src: &[f32]) -> Vec<u8> {
-    let mut out = vec![0u8; src.len() / 32 * 18];
+    let mut out = vec![0u8; block_span(src.len(), DType::Q4_0)];
     unsafe { ffi::llz_quantize_q4_0(src.as_ptr(), out.as_mut_ptr(), src.len()) };
     out
 }
 
 pub fn quantize_q8_0(src: &[f32]) -> Vec<u8> {
-    let mut out = vec![0u8; src.len() / 32 * 34];
+    let mut out = vec![0u8; block_span(src.len(), DType::Q8_0)];
     unsafe { ffi::llz_quantize_q8_0(src.as_ptr(), out.as_mut_ptr(), src.len()) };
     out
 }
 
 pub fn dequant_q4_0(src: &[u8], out: &mut [f32]) {
+    dequant_source(src, out.len(), DType::Q4_0);
     unsafe { ffi::llz_dequantize_q4_0(src.as_ptr(), out.as_mut_ptr(), out.len()) }
 }
 
 pub fn dequant_q8_0(src: &[u8], out: &mut [f32]) {
+    dequant_source(src, out.len(), DType::Q8_0);
     unsafe { ffi::llz_dequantize_q8_0(src.as_ptr(), out.as_mut_ptr(), out.len()) }
 }
 
 pub fn quantize_q2_0(src: &[f32]) -> Vec<u8> {
-    let mut out = vec![0u8; src.len() / 32 * 10];
+    let mut out = vec![0u8; block_span(src.len(), DType::Q2_0)];
     unsafe { ffi::llz_quantize_q2_0(src.as_ptr(), out.as_mut_ptr(), src.len()) };
     out
 }
 
 pub fn quantize_q3_0(src: &[f32]) -> Vec<u8> {
-    let mut out = vec![0u8; src.len() / 32 * 14];
+    let mut out = vec![0u8; block_span(src.len(), DType::Q3_0)];
     unsafe { ffi::llz_quantize_q3_0(src.as_ptr(), out.as_mut_ptr(), src.len()) };
     out
 }
 
 pub fn dequant_q2_0(src: &[u8], out: &mut [f32]) {
+    dequant_source(src, out.len(), DType::Q2_0);
     unsafe { ffi::llz_dequantize_q2_0(src.as_ptr(), out.as_mut_ptr(), out.len()) }
 }
 
 pub fn dequant_q3_0(src: &[u8], out: &mut [f32]) {
+    dequant_source(src, out.len(), DType::Q3_0);
     unsafe { ffi::llz_dequantize_q3_0(src.as_ptr(), out.as_mut_ptr(), out.len()) }
 }
 
@@ -412,6 +431,8 @@ struct Inner {
     tasks: AtomicPtr<Task>,
     len: AtomicUsize,
     stop: AtomicBool,
+    /// Set when a task panicked in the current round; the caller re-raises it.
+    failed: AtomicBool,
     /// Spin budget for *every* thread in a round, caller included. It is parsed
     /// once here rather than per thread so the caller and the workers cannot
     /// disagree about it.
@@ -441,6 +462,7 @@ impl Pool {
             tasks: AtomicPtr::new(std::ptr::null_mut()),
             len: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             spin_budget: spin_budget_from_env(),
         });
         let mut handles = Vec::with_capacity(n);
@@ -472,29 +494,41 @@ impl Pool {
         // new generation.
         inner.gen.fetch_add(1, Ordering::Release);
         work(inner, tasks);
-        if inner.n == 0 {
-            return;
-        }
-        let mut spins = 0u32;
-        while inner.done.load(Ordering::Acquire) < inner.n {
-            if spins < inner.spin_budget {
-                std::hint::spin_loop();
-                spins += 1;
-            } else {
-                std::thread::yield_now();
+        // Every worker must leave the round before this returns or unwinds: they
+        // still write through pointers into the caller's frame.
+        if inner.n > 0 {
+            let mut spins = 0u32;
+            while inner.done.load(Ordering::Acquire) < inner.n {
+                if spins < inner.spin_budget {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
             }
+        }
+        if inner.failed.swap(false, Ordering::AcqRel) {
+            panic!("a kernel task panicked on the thread pool; this step's output is incomplete");
         }
     }
 }
 
+/// Take task indices until none are left. A panic in a task is caught here and
+/// recorded instead of unwinding out of the round. Unwinding a worker would leave
+/// `done` short forever, so the caller would spin for good; unwinding the caller
+/// would free a frame its workers are still writing into. The caller re-raises
+/// once every thread has left the round.
 #[inline]
 fn work(inner: &Inner, tasks: &[Task]) {
-    loop {
+    let ran = std::panic::catch_unwind(AssertUnwindSafe(|| loop {
         let i = inner.next.fetch_add(1, Ordering::Relaxed);
         if i >= tasks.len() {
             return;
         }
         unsafe { tasks.get_unchecked(i).run() }
+    }));
+    if ran.is_err() {
+        inner.failed.store(true, Ordering::Release);
     }
 }
 
@@ -1416,6 +1450,39 @@ impl Cpu {
         h: usize,
         scale: f32,
     ) {
+        // The kernel reads every byte these bounds describe, and nothing else. Each
+        // head is `head_dim / 32` blocks at offset `h` of a row of `nblk` blocks, so
+        // the head must lie inside its row; a residual slot must lie inside its arena.
+        let nb = head_dim / 32;
+        let base_row = DType::Q4_0.row_bytes(32) * nblk;
+        let res_row = DType::Q2_0.row_bytes(32) * nblk;
+        assert!(
+            head_dim > 0 && head_dim.is_multiple_of(32) && (h + 1) * nb <= nblk,
+            "attn_head_iquf: head {h} of {head_dim} values does not fit {nblk} blocks per row"
+        );
+        assert!(
+            q.len() >= head_dim && out.len() >= head_dim && scores.len() >= n_ctx,
+            "attn_head_iquf needs q/out of {head_dim} values and {n_ctx} scores"
+        );
+        let base_need = n_ctx.checked_mul(base_row);
+        assert!(
+            base_need.is_some_and(|need| kbase.len() >= need && vbase.len() >= need),
+            "attn_head_iquf base cache is shorter than {n_ctx} rows"
+        );
+        assert!(kres_at.len() >= n_ctx && vres_at.len() >= n_ctx, "attn_head_iquf needs a residual slot per row");
+        for (slots, arena, which) in [(kres_at, kres, "K"), (vres_at, vres, "V")] {
+            for &slot in &slots[..n_ctx] {
+                if slot == u32::MAX {
+                    continue; // this row has no residual; the kernel reads its base alone
+                }
+                let end = (slot as usize + 1).checked_mul(res_row);
+                assert!(
+                    end.is_some_and(|end| end <= arena.len()),
+                    "attn_head_iquf {which} residual slot {slot} is outside its {} byte arena",
+                    arena.len()
+                );
+            }
+        }
         unsafe {
             ffi::llz_attn_head_iquf(
                 q.as_ptr(),
@@ -1470,5 +1537,108 @@ pub fn gemv_ref(w: &Tensor, x: &[f32], y: &mut [f32]) {
             acc += deq[i] * x[i];
         }
         *out = acc;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Shared by every task of the round: how many threads are inside a task yet.
+    struct Gate {
+        entered: AtomicUsize,
+        threads: usize,
+    }
+
+    /// Every task waits until every thread is inside one, then panics. Which thread
+    /// takes which task is scheduling, so without the gate a worker can sit the round
+    /// out and the test passes by luck. With it, each thread, workers included, runs
+    /// a panicking task.
+    unsafe fn panic_once_every_thread_is_inside(arg: usize, _i: usize, _count: usize) {
+        let gate = &*(arg as *const Gate);
+        gate.entered.fetch_add(1, Ordering::SeqCst);
+        while gate.entered.load(Ordering::SeqCst) < gate.threads {
+            std::thread::yield_now();
+        }
+        panic!("a task failed on purpose");
+    }
+
+    unsafe fn do_nothing(_arg: usize, _i: usize, _count: usize) {}
+
+    #[test]
+    fn a_panicking_task_fails_its_round_and_the_pool_keeps_working() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let cpu = Cpu::new(4);
+            // Workers plus the caller: every one of them must take a panicking task.
+            let gate = Gate { entered: AtomicUsize::new(0), threads: cpu.pool.threads() + 1 };
+            let arg = &gate as *const Gate as usize;
+            let failed = std::panic::catch_unwind(AssertUnwindSafe(|| cpu.run_each(panic_once_every_thread_is_inside, arg, 16))).is_err();
+            let healthy = std::panic::catch_unwind(AssertUnwindSafe(|| cpu.run_each(do_nothing, 0, 16))).is_ok();
+            let _ = tx.send((failed, healthy));
+        });
+        // Before the fix a panicking worker left the round waiting forever, so the
+        // timeout is what reports that hang.
+        let (failed, healthy) = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the round never finished: a panicking task hung the pool");
+        assert!(failed, "the task's panic must reach the caller");
+        assert!(healthy, "the pool must still run the next round");
+    }
+
+    /// One head of the QUF attention over two rows, two blocks per row: the base
+    /// cache holds `base_len` bytes, the residual arena `arena_len`, and the first
+    /// row's residual slot is `slot`.
+    fn quf_head(h: usize, base_len: usize, arena_len: usize, slot: u32) {
+        let cpu = Cpu::new(1);
+        let (nblk, head_dim, n_ctx) = (2usize, 32usize, 2usize);
+        let q = vec![0.5f32; head_dim];
+        let base = vec![0u8; base_len];
+        let arena = vec![0u8; arena_len];
+        let slots = [slot, u32::MAX];
+        let mut out = vec![0f32; head_dim];
+        let mut scores = vec![0f32; n_ctx];
+        cpu.attn_head_iquf(&q, &base, &base, &arena, &arena, &slots, &slots, nblk, &mut out, &mut scores, n_ctx, head_dim, h, 1.0);
+        assert!(out.iter().all(|v| v.is_finite()), "attention over zeroed blocks must stay finite");
+    }
+
+    #[test]
+    fn quf_attention_accepts_every_head_that_fits_its_row() {
+        // Two rows of 2 blocks x 18 bytes = 72 base bytes; one residual row is 2 x 10 = 20.
+        quf_head(0, 72, 20, 0);
+        quf_head(1, 72, 20, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit")]
+    fn quf_attention_refuses_a_head_outside_its_row() {
+        quf_head(2, 72, 20, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "base cache is shorter")]
+    fn quf_attention_refuses_a_short_base_cache() {
+        quf_head(0, 71, 20, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "is outside its")]
+    fn quf_attention_refuses_a_residual_slot_outside_its_arena() {
+        quf_head(0, 72, 19, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "source has 17 bytes, needs 18")]
+    fn dequantize_refuses_a_source_one_byte_short() {
+        // One Q4_0 block is 18 bytes; the kernel would read the 18th.
+        let mut out = vec![0f32; 32];
+        dequant_q4_0(&[0u8; 17], &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "whole 32-value blocks")]
+    fn quantize_refuses_a_partial_block() {
+        quantize_q4_0(&[0f32; 31]);
     }
 }
