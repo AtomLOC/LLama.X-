@@ -1029,7 +1029,7 @@ impl Runner {
             // model repeats a block while each application keeps its own KV rows.
             for (slot, &l) in cfg.plan.iter().enumerate() {
                 let p = |m: &str| format!("blk.{l}.{m}");
-                rmsnorm(&x, &get(&p("attn_norm.weight")).row_f32(0), &mut xn);
+                rmsnorm(&x, &get(&p("attn_norm.weight")).row_cow(0), &mut xn);
                 tick.mark(1); // attn_norm
                 quantize(cpu, &xn, n_embd, &mut q8);
                 {
@@ -1039,15 +1039,15 @@ impl Runner {
                 }
                 for (name, out, width) in [("attn_q.bias", &mut q, nq), ("attn_k.bias", &mut k, nk), ("attn_v.bias", &mut v, nk)] {
                     if let Some(bias) = tensors.get(&p(name)) {
-                        let bias = bias.row_f32(0);
+                        let bias = bias.row_cow(0);
                         for row in out.chunks_exact_mut(width) {
                             cpu.add_inplace(&mut row[..bias.len()], &bias);
                         }
                     }
                 }
                 if cfg.qk_norm {
-                    let qn = get(&p("attn_q_norm.weight")).row_f32(0);
-                    let kn = get(&p("attn_k_norm.weight")).row_f32(0);
+                    let qn = get(&p("attn_q_norm.weight")).row_cow(0);
+                    let kn = get(&p("attn_k_norm.weight")).row_cow(0);
                     for head in q.chunks_exact_mut(hd) {
                         cpu.rmsnorm_inplace(head, &qn, eps);
                     }
@@ -1111,7 +1111,7 @@ impl Runner {
                 cpu.add_inplace(&mut x, &proj);
                 tick.mark(6); // attn_out
 
-                rmsnorm(&x, &get(&p("ffn_norm.weight")).row_f32(0), &mut xn);
+                rmsnorm(&x, &get(&p("ffn_norm.weight")).row_cow(0), &mut xn);
                 quantize(cpu, &xn, n_embd, &mut q8);
                 {
                     let mut outs: [&mut [f32]; 2] = [&mut gate, &mut up];
@@ -1130,7 +1130,7 @@ impl Runner {
             // Only the last position's logits are ever needed.
             if want_logits {
                 let norm = get("output_norm.weight");
-                cpu.rmsnorm(&s.x, &norm.row_f32(0), &mut s.xn, eps);
+                cpu.rmsnorm(&s.x, &norm.row_cow(0), &mut s.xn, eps);
                 let out = if tensors.contains_key("output.weight") {
                     get("output.weight")
                 } else {
@@ -1139,7 +1139,7 @@ impl Runner {
                 if both {
                     // Second-to-last position: its own normed hidden state.
                     let mut xa = vec![0.0f32; n_embd];
-                    cpu.rmsnorm(&x[(n - 2) * n_embd..(n - 1) * n_embd], &norm.row_f32(0), &mut xa, eps);
+                    cpu.rmsnorm(&x[(n - 2) * n_embd..(n - 1) * n_embd], &norm.row_cow(0), &mut xa, eps);
                     self.logits_a.resize(s.logits.len(), 0.0);
                     cpu.gemv(out, &xa, &mut self.logits_a, &mut s.q8);
                 }
@@ -1190,7 +1190,7 @@ impl Runner {
                 let qw = get(&p("attn_q.weight"));
                 let kw = get(&p("attn_k.weight"));
                 let vw = get(&p("attn_v.weight"));
-                cpu.rmsnorm(&s.x, &get(&p("attn_norm.weight")).row_f32(0), &mut s.xn, eps);
+                cpu.rmsnorm(&s.x, &get(&p("attn_norm.weight")).row_cow(0), &mut s.xn, eps);
                 tick.mark(1); // attn_norm
                 if fused_qkv && cpu.is_quantized(qw) && cpu.is_quantized(kw) && cpu.is_quantized(vw) {
                     cpu.quantize_act(&s.xn, &mut s.q8);
@@ -1206,13 +1206,13 @@ impl Runner {
                 }
                 for (name, out) in [("attn_q.bias", &mut s.q), ("attn_k.bias", &mut s.k), ("attn_v.bias", &mut s.v)] {
                     if let Some(b) = tensors.get(&p(name)) {
-                        let b = b.row_f32(0);
+                        let b = b.row_cow(0);
                         cpu.add_inplace(&mut out[..b.len()], &b);
                     }
                 }
                 if cfg.qk_norm {
-                    let qn = get(&p("attn_q_norm.weight")).row_f32(0);
-                    let kn = get(&p("attn_k_norm.weight")).row_f32(0);
+                    let qn = get(&p("attn_q_norm.weight")).row_cow(0);
+                    let kn = get(&p("attn_k_norm.weight")).row_cow(0);
                     for h in 0..n_head {
                         cpu.rmsnorm_inplace(&mut s.q[h * hd..(h + 1) * hd], &qn, eps);
                     }
@@ -1326,7 +1326,7 @@ impl Runner {
 
                 let gw = get(&p("ffn_gate.weight"));
                 let uw = get(&p("ffn_up.weight"));
-                cpu.rmsnorm(&s.x, &get(&p("ffn_norm.weight")).row_f32(0), &mut s.xn, eps);
+                cpu.rmsnorm(&s.x, &get(&p("ffn_norm.weight")).row_cow(0), &mut s.xn, eps);
                 if fused_swiglu && cpu.is_quantized(gw) && cpu.is_quantized(uw) {
                     cpu.quantize_act(&s.xn, &mut s.q8);
                     let mut outs: [&mut [f32]; 2] = [&mut s.gate, &mut s.up];
@@ -1340,7 +1340,7 @@ impl Runner {
                 cpu.add_inplace(&mut s.x, &s.proj);
                 tick.mark(7); // ffn
             }
-            cpu.rmsnorm(&s.x, &get("output_norm.weight").row_f32(0), &mut s.xn, eps);
+            cpu.rmsnorm(&s.x, &get("output_norm.weight").row_cow(0), &mut s.xn, eps);
             if want_logits {
                 let out = if tensors.contains_key("output.weight") {
                     get("output.weight")
