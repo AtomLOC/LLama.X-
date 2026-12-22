@@ -12,8 +12,9 @@
 //! baseline, not a claim.
 
 use crate::backend::cpu;
-use crate::gguf::{DType, Gguf, TensorInfo, Value, GGUF_HEADER_LEN, QUF_HEADER_LEN, QUF_MAGIC, QUF_NO_RESIDUAL};
+use crate::gguf::{DType, Gguf, Value, GGUF_HEADER_LEN, QUF_HEADER_LEN, QUF_MAGIC, QUF_NO_RESIDUAL};
 use crate::tensor::{f16_to_f32, f32_to_f16, Quf, Tensor};
+use crate::stream::{logical_tensors, write_decoded, Image, CHUNK_VALUES};
 
 pub const BASE_SUFFIX: &str = ".quf.base";
 pub const RES_SUFFIX: &str = ".quf.res";
@@ -373,69 +374,14 @@ pub type OutTensor = (String, DType, Vec<u64>, Vec<u8>);
 /// Every tensor of `g`, encoded as `out_dt`. QUF base+residual pairs are merged
 /// into one tensor; a plain GGUF tensor already stored as `out_dt` is copied.
 pub fn gather_tensors(g: &Gguf, out_dt: DType) -> Result<Vec<OutTensor>, String> {
-    let mut out_tensors: Vec<OutTensor> = Vec::new();
-
-    if g.quf.is_some() {
-        use std::collections::BTreeMap;
-        let mut bases: BTreeMap<String, usize> = BTreeMap::new();
-        let mut reses: BTreeMap<String, usize> = BTreeMap::new();
-        let mut plain: Vec<usize> = Vec::new();
-        for (i, info) in g.tensors.iter().enumerate() {
-            if let Some(name) = info.name.strip_suffix(".quf.base") {
-                bases.insert(name.to_string(), i);
-            } else if let Some(name) = info.name.strip_suffix(".quf.res") {
-                reses.insert(name.to_string(), i);
-            } else {
-                plain.push(i);
-            }
-        }
-        for (name, bi) in &bases {
-            let binfo = &g.tensors[*bi];
-            let bt = Tensor::load(&g, binfo)?;
-            let rt = if let Some(ri) = reses.get(name) {
-                Some(Tensor::load(&g, &g.tensors[*ri])?)
-            } else {
-                None
-            };
-            let rows = bt.rows;
-            let cols = bt.cols;
-            let mut data = Vec::with_capacity(rows * cols * out_dt.element_bytes());
-            let mut row = vec![0.0f32; cols];
-            let mut rrow = vec![0.0f32; cols];
-            for r in 0..rows {
-                bt.row_into(r, &mut row);
-                if let Some(ref rt) = rt {
-                    rt.row_into(r, &mut rrow);
-                    for i in 0..cols {
-                        row[i] += rrow[i];
-                    }
-                }
-                push_f32_row(&mut data, &row, out_dt);
-            }
-            let dims = logical_dims(binfo, rows, cols);
-            out_tensors.push((name.clone(), out_dt, dims, data));
-        }
-        for i in plain {
-            let info = &g.tensors[i];
-            let t = Tensor::load(&g, info)?;
-            let data = tensor_to_dtype_bytes(&t, out_dt);
-            let dims = logical_dims(info, t.rows, t.cols);
-            out_tensors.push((info.name.clone(), out_dt, dims, data));
-        }
-    } else {
-        for info in &g.tensors {
-            if info.dtype == out_dt {
-                let raw = g.tensor_bytes(info).to_vec();
-                out_tensors.push((info.name.clone(), out_dt, info.dims.clone(), raw));
-                continue;
-            }
-            let t = Tensor::load(&g, info)?;
-            let data = tensor_to_dtype_bytes(&t, out_dt);
-            out_tensors.push((info.name.clone(), out_dt, info.dims.clone(), data));
-        }
+    let mut image = Image(&g.bytes);
+    let mut out = Vec::new();
+    for t in logical_tensors(g.quf.is_some(), g.data_start, &g.tensors) {
+        let mut data = Vec::new();
+        write_decoded(&mut image, &t, out_dt, CHUNK_VALUES, &mut data)?;
+        out.push((t.name, out_dt, t.dims, data));
     }
-
-    Ok(out_tensors)
+    Ok(out)
 }
 
 /// Decompile a QUF or quantized GGUF container into a plain GGUF.
@@ -460,35 +406,6 @@ pub fn decompile(src_path: &str, out_path: &str, dtype: DecompileDtype) -> Resul
         out_bytes,
         dtype,
     })
-}
-
-fn push_f32_row(out: &mut Vec<u8>, row: &[f32], dt: DType) {
-    match dt {
-        DType::F32 => for v in row { out.extend_from_slice(&v.to_le_bytes()); },
-        DType::F16 => for v in row { out.extend_from_slice(&f32_to_f16(*v).to_le_bytes()); },
-        _ => for v in row { out.extend_from_slice(&v.to_le_bytes()); },
-    }
-}
-
-fn tensor_to_dtype_bytes(t: &Tensor, dt: DType) -> Vec<u8> {
-    let mut data = Vec::with_capacity(t.rows * t.cols * dt.element_bytes());
-    let mut row = vec![0.0f32; t.cols];
-    for r in 0..t.rows {
-        t.row_into(r, &mut row);
-        push_f32_row(&mut data, &row, dt);
-    }
-    data
-}
-
-fn logical_dims(info: &TensorInfo, rows: usize, cols: usize) -> Vec<u64> {
-    if info.dims.len() >= 2 {
-        let d0 = info.dims[0] as usize;
-        let d1 = info.dims[1] as usize;
-        if d0 == cols && d1 == rows {
-            return info.dims.clone();
-        }
-    }
-    if rows == 1 { vec![cols as u64] } else { vec![cols as u64, rows as u64] }
 }
 
 /// One row of the quality table.

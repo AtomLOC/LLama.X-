@@ -36,6 +36,45 @@ while the OpenCL kernel runs can halve its measured throughput (37-43 GFLOPS idl
 against 8.6 under load). Re-run `bench-kernels` on a quiet desktop before quoting a
 figure.
 
+## Every weight format
+
+One GEMV at 4096x4096 (9 MiB of Q4_0, cache resident) on one thread, from
+`llz bench-kernels --device cpu`. Each ratio is Q4_0's time divided by that
+format's time in the same run, so larger is faster. The "before" column comes from
+a run before the Zig integer kernel existed, when those formats ran as scalar Rust.
+`—` means the format was not measured in that run.
+
+| format | path | before (Q4_0 0.665 ms) | now (Q4_0 1.163 ms) |
+|---|---|---|---|
+| Q4_0 | Zig | 1.00x | 1.00x |
+| Q4_1 | Zig | — | 0.89x |
+| Q5_0 | Zig | — | 0.94x |
+| Q5_1 | Zig | — | 1.04x |
+| Q4_K | Zig | — | 1.57x |
+| BF16 | Zig | — | 0.49x |
+| Q8_K | Zig integer | 0.18x | 1.22x |
+| IQ4_NL | Zig integer | 0.04x | 0.87x |
+| IQ4_XS | Zig integer | 0.06x | 0.93x |
+| MXFP4 | Zig integer | 0.06x | 0.91x |
+| TQ1_0 | Zig integer | 0.06x | 0.55x |
+| TQ2_0 | Zig integer | 0.09x | 1.04x |
+| IQ1_S | Rust scalar | — | 0.11x |
+| IQ2_XXS | Rust scalar | — | 0.02x |
+
+This machine is noisy at this scale. Across four runs the Q4_0 baseline measured
+0.665, 1.423, 1.366 and 1.163 ms, and one format's ratio moved 2.4x between two
+runs (Q5_0: 0.97x, then 0.40x). In the latest run the Zig rows span 0.49x to 1.57x
+of Q4_0, so differences between them are not meaningful. The move on the integer
+formats, 7x to 20x against the same Q4_0, is far larger than that spread.
+
+- BF16 stores 32 MiB at this size against 9 MiB for Q4_0, so its ratio mostly
+  measures memory traffic.
+- The six-thread ratios are lower than one-thread ones for BF16 (0.28x) and the Q5
+  formats (0.47x to 0.49x). The cause is not yet isolated. This file treats the
+  one-thread row as the stable one.
+- IQ1_S and IQ2_XXS still run in scalar Rust: about 11 ms and 71 ms for this GEMV
+  on one thread. They are the largest gap left.
+
 ## End to end
 
 Real GGUFs, decode with a short prompt:
@@ -91,6 +130,64 @@ bandwidth floor for that machine.
 `--kv-iquf` (packed q4_0+q2_0 KV cache) is a memory trade, not a speed one: at a
 512-token context it costs 2-3x decode throughput (23-49 tok/s against 85-95)
 because every attention read now dequantizes.
+
+## Decode attention and the sampler
+
+These use a synthetic model with SmolLM-135M's shape: 30 layers, 9 query and 3 KV
+heads, width 576, FFN 1536, vocabulary 49,152, 134.5M parameters. Its weights are
+random Q4_0 blocks, so the text is noise, but every matrix has the real size and a
+decode step does the same work. `tools/make_shape_gguf.py` writes it.
+
+Decode attention ran its heads one after another on the calling thread, while the
+other threads waited. From 128 cached positions the heads are now dealt out over
+the pool. Each row below times single decode steps with the serial and the
+parallel runner alternated in one process, so drift between them cancels. The
+parallel runner is forced on for every row:
+
+| cached positions | serial, min / median (us per step) | parallel, min / median | ratio, min |
+|---|---|---|---|
+| 1 | 3949 / 5265 | 4262 / 5623 | 0.93x |
+| 16 | 4116 / 4562 | 4217 / 4732 | 0.98x |
+| 32 | 4143 / 7359 | 4218 / 8018 | 0.98x |
+| 48 | 4548 / 6187 | 4862 / 6381 | 0.94x |
+| 64 | 4242 / 6198 | 4095 / 6275 | 1.04x |
+| 128 | 4680 / 5260 | 4309 / 4745 | 1.09x |
+| 256 | 5481 / 5611 | 4717 / 4966 | 1.16x |
+| 512 | 7148 / 7410 | 5581 / 5813 | 1.28x |
+| 1024 | 10447 / 10974 | 7191 / 7723 | 1.45x |
+
+Below 64 positions the split costs more than it saves, so the default starts at
+128 (`LLZ_ATTN_MIN_CTX`). Whole-process runs agree in direction: `bench_matrix.py`,
+4 threads, 64 decoded tokens after a 512-token prompt, 10 interleaved rounds gave a
+median of 145.6 tok/s before and 176.2 after. This box was shared with other work
+during those runs, and the after-spread was 37%, so read the process-level figure as
+direction only. The same comparison at one token (same code path, a control) gave
+241.3 and 231.1, which is the noise floor at that spread.
+
+The sampler runs once per generated token, and it used to allocate and select over
+the whole vocabulary. Default settings (temperature 0.8, top-k 40, top-p 0.95),
+3000 draws on random logits, time per draw:
+
+| vocabulary | before | after |
+|---|---|---|
+| 49,152 | 161 us | 28 us |
+| 151,936 | 595 us | 68 us |
+
+With the repeat penalty off, the new sampler drew the same token as the previous
+one in all 70,000 draws: four vocabulary sizes, seven top-k, top-p and temperature
+settings, distinct logits. Equal logits are the one place the two differ. The
+previous selection left the order of ties unspecified; the new one takes the lower
+token id. On quarter-step logits, which tie constantly, 44% of draws differ.
+
+The repeat penalty changed too. It used to act on every copy of a token in the whole
+context, so a token seen 60 times in a 2,000-token prompt had its logit scaled by
+1.1^60, about 304. It now acts once per distinct token in the last 64 tokens, which
+is llama.cpp's default window. The penalty also applies before the argmax, so
+`--temp 0` output changes too. This changes generated text and does not change speed.
+With the penalty set to 1.0 the output is byte-identical to the previous build, which
+checks that the sampling and greedy paths themselves did not move. Quality on a real
+model was not measured here; the random-weight model only shows that the change
+takes effect.
 
 ## Against llama.cpp
 
@@ -222,7 +319,9 @@ All read once at startup: `LLZ_PROFILE=1` prints the per-phase decode breakdown,
 burned 2.26x the CPU for the same tokens), `LLZ_CHUNKS` sets chunks per thread
 (default 4, measured best), `LLZ_PAR_THRESHOLD` sets the minimum work before a GEMV
 goes parallel, and `LLZ_NO_BATCH=1` forces the one-token-per-pass prefill path used
-to prove the batched path gives the same output.
+to prove the batched path gives the same output. `LLZ_ATTN_MIN_CTX` sets the
+context length from which decode attention spreads its heads over the pool (default
+128; a value such as 1000000000 keeps it serial).
 
 ## Reference numerics
 

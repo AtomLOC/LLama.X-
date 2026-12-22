@@ -3,6 +3,7 @@
 use crate::gguf::{Gguf, Value};
 use crate::json::Json;
 use crate::tensor::{f16_to_f32, f32_to_f16};
+use crate::{expand_template, plan_stages, positional, stage_values, ANSWER_TPL, LOOP_TPL, OUTPUT_TPL, REASONER_TPL};
 
 #[test]
 fn json_roundtrip() {
@@ -380,6 +381,33 @@ fn quf_container_parses_and_rejects_out_of_range_streams() {
 }
 
 #[test]
+fn bf16_gemv_matches_the_dequantized_reference() {
+    use crate::backend::cpu::{gemv_ref, Cpu};
+    use crate::tensor::{Tensor, Weight};
+
+    // Enough rows to split across the pool. 52 columns is six full 8-lane vectors
+    // and a 4-lane tail, so the kernel's scalar remainder runs as well.
+    let (rows, cols) = (300usize, 52usize);
+    let mut raw = Vec::with_capacity(rows * cols * 2);
+    for i in 0..rows * cols {
+        let v = ((i as f32) * 0.173).sin() * 0.5;
+        raw.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+    }
+    let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.37).cos()).collect();
+    let t = Tensor { name: "t".into(), rows, cols, w: Weight::Bf16(raw.into()) };
+
+    // Float weights need no quantized scratch, so an empty slice is correct here.
+    let cpu = Cpu::new(4);
+    let mut got = vec![0f32; rows];
+    cpu.gemv(&t, &x, &mut got, &mut []);
+    let mut want = vec![0f32; rows];
+    gemv_ref(&t, &x, &mut want);
+    for (r, (g, e)) in got.iter().zip(&want).enumerate() {
+        assert!((g - e).abs() <= 1e-4 * e.abs().max(1.0), "bf16 row {r}: {g} vs {e}");
+    }
+}
+
+#[test]
 fn quantized_gemv_matches_dequantized_reference() {
     use crate::backend::cpu::{quantize_q4_0, Cpu};
     use crate::tensor::{Tensor, Weight};
@@ -431,6 +459,82 @@ fn sampler_is_deterministic_and_respects_top_k() {
     }
     let mut greedy = Sampler::new(0.0, 0, 1.0, 1.0, 1);
     assert_eq!(greedy.sample(&mut logits.clone(), &[]), 3);
+}
+
+/// A token repeated in the penalty window is penalized once, not once per copy.
+/// Token 1 starts ahead of token 2 (2.0 vs 1.7). One penalty leaves it ahead
+/// (2.0 / 1.1 = 1.82); five compounded penalties would drop it below (0.91).
+#[test]
+fn repeat_penalty_counts_each_recent_token_once() {
+    use crate::sampler::Sampler;
+    let logits = vec![0.0f32, 2.0, 1.7];
+    let mut greedy = Sampler::new(0.0, 0, 1.0, 1.1, 1);
+    assert_eq!(greedy.sample(&mut logits.clone(), &[1, 1, 1, 1, 1]), 1);
+}
+
+/// Only the last 64 tokens are penalized. Token 2 (1.7) is penalized to 1.55
+/// when it is in the window, which loses to token 1 (1.6); outside the window it
+/// keeps 1.7 and wins.
+#[test]
+fn repeat_penalty_looks_back_64_tokens_only() {
+    use crate::sampler::Sampler;
+    let logits = vec![0.0f32, 1.6, 1.7];
+    let mut greedy = Sampler::new(0.0, 0, 1.0, 1.1, 1);
+    let mut outside = vec![2u32];
+    outside.extend_from_slice(&[0; 64]);
+    assert_eq!(greedy.sample(&mut logits.clone(), &outside), 2);
+    let mut inside = vec![2u32];
+    inside.extend_from_slice(&[0; 63]);
+    assert_eq!(greedy.sample(&mut logits.clone(), &inside), 1);
+}
+
+/// NaN logits are never chosen, whether the top-k list is full or not.
+#[test]
+fn nan_logits_are_never_sampled() {
+    use crate::sampler::Sampler;
+    let logits = vec![f32::NAN, 1.0, f32::NAN, 0.5];
+    let mut s = Sampler::new(0.8, 2, 1.0, 1.0, 9);
+    let mut s_all = Sampler::new(0.8, 0, 1.0, 1.0, 9);
+    for _ in 0..64 {
+        let t = s.sample(&mut logits.clone(), &[]);
+        assert!(t == 1 || t == 3, "sampled a NaN logit: {t}");
+        let u = s_all.sample(&mut logits.clone(), &[]);
+        assert!(u == 1 || u == 3, "sampled a NaN logit: {u}");
+    }
+    assert_eq!(Sampler::new(0.8, 2, 1.0, 1.0, 9).sample(&mut [f32::NAN; 4], &[]), 0);
+}
+
+/// Top-p keeps the smallest prefix that reaches its mass, so a token holding
+/// nearly all of it is the only one ever drawn.
+#[test]
+fn top_p_keeps_the_nucleus_only() {
+    use crate::sampler::Sampler;
+    let mut logits = vec![0.0f32; 32];
+    logits[5] = 12.0;
+    for seed in 1..=64u64 {
+        let mut s = Sampler::new(1.0, 0, 0.5, 1.0, seed);
+        assert_eq!(s.sample(&mut logits.clone(), &[]), 5);
+    }
+}
+
+/// Decode attention spreads heads over the pool once the context is long enough.
+/// Each head is independent, so 300 positions must give the same logits bit for bit
+/// on one thread and on four.
+#[test]
+fn parallel_decode_attention_is_bit_identical_to_serial() {
+    use crate::model::{Model, Runner};
+    let tiny = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/tiny-q4_0-quf12r.quf");
+    let run = |threads: usize| -> Vec<u32> {
+        let model = Model::load(tiny, threads).expect("tiny fixture loads");
+        let vocab = model.cfg.vocab;
+        let mut r = Runner::new(model, 320).expect("tiny runner builds");
+        let n = 300;
+        for i in 0..n {
+            r.forward(((i * 7) % vocab) as u32, i + 1 == n);
+        }
+        r.s.logits.iter().map(|v| v.to_bits()).collect()
+    };
+    assert_eq!(run(1), run(4));
 }
 
 /// A QUF pair must reconstruct closer than its base stream alone, and the
@@ -705,7 +809,7 @@ fn batched_prefill_matches_one_token_at_a_time() {
     let ts = [
         mk(7, Weight::Q4_0(quantize_q4_0(&q4).into())),
         mk(3, Weight::Q8_0(quantize_q8_0(&q8).into())),
-        mk(5, Weight::K(DType::Q4K, k.into())),
+        mk(5, Weight::Block(DType::Q4K, k.into())),
     ];
 
     for threads in [1usize, 4] {
@@ -822,7 +926,6 @@ fn unpack_writes_each_tensor_raw_and_decoded() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 
 /// A GGUF with no tensors whose metadata is `arch` plus the given u32 keys.
 fn gguf_with_u32_keys(arch: &str, keys: &[(&str, u32)]) -> Vec<u8> {
@@ -947,3 +1050,336 @@ fn a_tensor_view_shares_the_file_image_instead_of_copying_it() {
     assert_eq!(&view[..], &(16u8..24).collect::<Vec<u8>>()[..]);
     assert_eq!(std::sync::Arc::strong_count(&image), 2, "the view holds the image, not a copy");
 }
+
+#[test]
+fn streamed_rows_are_the_same_bytes_for_any_chunk_size() {
+    use crate::gguf::DType;
+    use crate::quf::write_gguf;
+    use crate::stream::{logical_tensors, write_decoded, Image, CHUNK_VALUES};
+    use crate::tensor::Tensor;
+
+    let dir = std::env::temp_dir().join(format!("llz-stream-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("in.gguf");
+    let src = src.to_str().unwrap();
+
+    // 37 rows of 64 values. A 128-value budget decodes 2 rows per step, so the
+    // steps end on an odd row and every chunk boundary is crossed.
+    let vals: Vec<f32> = (0..37 * 64).map(|i| ((i * 7919) % 201) as f32 * 0.01 - 1.0).collect();
+    let f32_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let q8 = crate::backend::cpu::quantize_q8_0(&vals);
+    write_gguf(src, 3, &[], &[
+        ("w.f32".to_string(), DType::F32, vec![64, 37], f32_bytes),
+        ("w.q8".to_string(), DType::Q8_0, vec![64, 37], q8),
+    ])
+    .unwrap();
+
+    let g = Gguf::open(src).unwrap();
+    let mut image = Image(&g.bytes);
+    for t in logical_tensors(false, g.data_start, &g.tensors) {
+        let loaded = Tensor::load(&g, g.tensor(&t.name).unwrap()).unwrap();
+        let want: Vec<u8> = (0..loaded.rows)
+            .flat_map(|r| loaded.row_f32(r))
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        let mut small = Vec::new();
+        let n = write_decoded(&mut image, &t, DType::F32, 128, &mut small).unwrap();
+        assert_eq!(n, small.len());
+        assert_eq!(small, want, "`{}` differs when decoded 2 rows per step", t.name);
+
+        let mut whole = Vec::new();
+        write_decoded(&mut image, &t, DType::F32, CHUNK_VALUES, &mut whole).unwrap();
+        assert_eq!(whole, want, "`{}` differs when decoded in one step", t.name);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quf_pair_unpacks_to_the_sum_of_its_two_streams() {
+    use crate::gguf::DType;
+    use crate::quf::{build_with, write_gguf, DecompileDtype, Target};
+    use crate::tensor::{Quf, Tensor};
+    use crate::unpack::{unpack, Mode};
+
+    let dir = std::env::temp_dir().join(format!("llz-quf-unpack-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("in.gguf");
+    let src = src.to_str().unwrap();
+    let quf = dir.join("model.quf");
+    let quf = quf.to_str().unwrap();
+
+    let vals: Vec<f32> = (0..4 * 64).map(|i| ((i * 37) % 101) as f32 * 0.02 - 1.0).collect();
+    let norm: Vec<f32> = (0..64).map(|i| 1.0 + i as f32 * 0.001).collect();
+    let f32_of = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    write_gguf(src, 3, &[], &[
+        ("blk.w".to_string(), DType::F32, vec![64, 4], f32_of(&vals)),
+        ("norm".to_string(), DType::F32, vec![64], f32_of(&norm)),
+    ])
+    .unwrap();
+    build_with(src, quf, Target::Pair(Quf::Q6), &[]).unwrap();
+
+    let out = dir.join("decoded");
+    unpack(quf, out.to_str().unwrap(), Mode::Decoded(DecompileDtype::F32)).unwrap();
+
+    // Reference: both streams read by the in-memory loader and added row by row.
+    let g = Gguf::open(quf).unwrap();
+    let base = Tensor::load(&g, g.tensor("blk.w.quf.base").unwrap()).unwrap();
+    let res = Tensor::load(&g, g.tensor("blk.w.quf.res").unwrap()).unwrap();
+    let mut sum = Vec::new();
+    for r in 0..base.rows {
+        for (b, x) in base.row_f32(r).into_iter().zip(res.row_f32(r)) {
+            sum.push(b + x);
+        }
+    }
+    let want: Vec<u8> = sum.iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(std::fs::read(out.join("blk.w.f32")).unwrap(), want);
+
+    // The residual is applied: the pair is closer to the source than the base stream alone.
+    let decoded: Vec<f32> = want.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let base_only: Vec<f32> = (0..base.rows).flat_map(|r| base.row_f32(r)).collect();
+    let err = |xs: &[f32]| xs.iter().zip(&vals).map(|(a, b)| (a - b).abs()).sum::<f32>();
+    assert!(err(&decoded) < err(&base_only) / 2.0, "pair error {} vs base {}", err(&decoded), err(&base_only));
+
+    // A plain tensor in the same file is copied exactly, and the manifest says where each came from.
+    assert_eq!(std::fs::read(out.join("norm.f32")).unwrap(), f32_of(&norm));
+    let manifest = Json::parse(&std::fs::read_to_string(out.join("manifest.json")).unwrap()).unwrap();
+    let entries = manifest.get("tensors").and_then(|v| v.as_arr()).unwrap();
+    let kind = |name: &str| {
+        entries
+            .iter()
+            .find(|e| e.get("name").and_then(|v| v.as_str()) == Some(name))
+            .and_then(|e| e.get("type").and_then(|v| v.as_str()))
+            .map(str::to_string)
+    };
+    assert_eq!(kind("blk.w").as_deref(), Some("quf"));
+    assert_eq!(kind("norm").as_deref(), Some("f32"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn header_parses_from_its_prefix_and_checks_data_against_the_file_length() {
+    use crate::gguf::{DType, Header};
+    use crate::quf::write_gguf;
+
+    let dir = std::env::temp_dir().join(format!("llz-prefix-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("in.gguf");
+    let src = src.to_str().unwrap();
+    let bytes: Vec<u8> = (0..64).flat_map(|i| (i as f32).to_le_bytes()).collect();
+    write_gguf(src, 3, &[], &[("w".to_string(), DType::F32, vec![32, 2], bytes)]).unwrap();
+
+    let file = std::fs::read(src).unwrap();
+    let len = file.len() as u64;
+    let whole = Header::parse(&file, len).unwrap();
+    let prefix = &file[..whole.data_start];
+
+    // The header comes out the same from the prefix alone, without the tensor data.
+    let from_prefix = Header::parse(prefix, len).expect("header parses from its prefix");
+    assert_eq!(from_prefix.data_start, whole.data_start);
+    assert_eq!(from_prefix.tensors.len(), 1);
+    assert_eq!(from_prefix.tensors[0].name, "w");
+
+    // The data is checked against the file's length, not the prefix's.
+    let err = Header::parse(prefix, whole.data_start as u64 + 1).err().expect("short file is refused");
+    assert!(err.contains("but the file is"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn decoding_refuses_a_row_wider_than_the_decode_buffers() {
+    use crate::gguf::DType;
+    use crate::stream::{check_decodable, LogicalTensor, Stream, MAX_ROW_VALUES};
+
+    let stream = |cols| Stream { dtype: DType::F32, rows: 1, cols, at: 0 };
+    let wide = LogicalTensor { name: "wide".to_string(), dims: vec![], base: stream(MAX_ROW_VALUES + 1), res: None };
+    let err = check_decodable(&wide, DType::F16).unwrap_err();
+    assert!(err.contains("limited to"), "{err}");
+    // Copying the stored bytes decodes nothing, so the same tensor is fine as f32.
+    check_decodable(&wide, DType::F32).expect("a copy needs no row buffer");
+}
+
+#[test]
+fn unpack_refuses_an_undecodable_tensor_before_it_writes_anything() {
+    use crate::gguf::DType;
+    use crate::quf::{write_gguf, DecompileDtype};
+    use crate::unpack::{unpack, Mode};
+
+    let dir = std::env::temp_dir().join(format!("llz-unpack-refuse-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("in.gguf");
+    let src = src.to_str().unwrap();
+    let f32_bytes: Vec<u8> = (0..32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+    write_gguf(src, 3, &[], &[
+        ("ok".to_string(), DType::F32, vec![32u64], f32_bytes),
+        // Q8_1 is a real GGUF type this build does not decode (it stays refused).
+        ("q81".to_string(), DType::Q8_1, vec![32u64], vec![0u8; 36]),
+    ])
+    .unwrap();
+
+    let out = dir.join("out");
+    let err = match unpack(src, out.to_str().unwrap(), Mode::Decoded(DecompileDtype::F32)) {
+        Ok(_) => panic!("an undecodable tensor must be refused"),
+        Err(e) => e,
+    };
+    assert!(err.contains("does not decode yet"), "{err}");
+    assert!(!out.exists(), "a refused unpack must not leave a directory behind");
+
+    // Native mode copies the stored bytes, so the same file unpacks.
+    unpack(src, out.to_str().unwrap(), Mode::Native).unwrap();
+    assert_eq!(std::fs::read(out.join("q81.bin")).unwrap(), vec![0u8; 36]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------ run chaining
+
+fn argv(s: &[&str]) -> Vec<String> {
+    s.iter().map(|x| x.to_string()).collect()
+}
+
+#[test]
+fn template_expansion_is_single_pass_and_never_rescans_a_value() {
+    // The bug chained `String::replace` calls had: `.replace("{prompt}", p)`
+    // before `{reasoning}` rewrote the request wherever the model quoted it.
+    let reasoning = "The user asks: The capital of France is. So answer Paris.";
+    let out = expand_template("Q:{prompt}\nR:{reasoning}\nA:", &[
+        ("prompt", "The capital of France is"),
+        ("reasoning", reasoning),
+    ])
+    .unwrap();
+    assert_eq!(out, "Q:The capital of France is\nR:The user asks: The capital of France is. So answer Paris.\nA:");
+    // A quiet template with no {prompt} must still deliver the quoted text whole.
+    let out = expand_template("R:{reasoning}", &[("prompt", "P"), ("reasoning", reasoning)]).unwrap();
+    assert_eq!(out, format!("R:{reasoning}"));
+
+    // A value that itself looks like a placeholder is never expanded again.
+    let out = expand_template("{reasoning}", &[("reasoning", "{prompt}")]).unwrap();
+    assert_eq!(out, "{prompt}");
+}
+
+#[test]
+fn template_expansion_reports_mistakes_instead_of_passing_them_to_a_model() {
+    assert!(expand_template("{answer}", &[("prompt", "p")]).unwrap_err().contains("unknown placeholder `{answer}`"));
+    assert!(expand_template("a { b", &[]).unwrap_err().contains("unclosed"));
+    assert!(expand_template("a } b", &[]).unwrap_err().contains("unmatched"));
+    // Braces a template really needs survive.
+    assert_eq!(expand_template("{{prompt}}", &[("prompt", "p")]).unwrap(), "{prompt}");
+    assert_eq!(expand_template("JSON {{\"k\": 1}} ok", &[]).unwrap(), "JSON {\"k\": 1} ok");
+}
+
+#[test]
+fn a_chain_puts_the_thought_ahead_of_the_answer_in_order() {
+    let args = argv(&["m.gguf", "-p", "q", "-n", "16", "--temp", "0", "--chain", "{chain}", "--output-template", "Answer: {reasoning}"]);
+    let stages = plan_stages(&args, "m.gguf").unwrap();
+    let tpls: Vec<&str> = stages.iter().map(|s| s.template).collect();
+    assert_eq!(tpls, vec![REASONER_TPL, LOOP_TPL, "Answer: {reasoning}"]);
+    // Reason passes take --reasoner-tokens; the answer takes -n.
+    assert_eq!(stages[0].max_tokens, 16);
+    assert_eq!(stages[1].max_tokens, 16);
+    assert_eq!(stages[2].max_tokens, 16);
+}
+
+#[test]
+fn chain_specs_carry_their_own_model_and_token_budget() {
+    let args = argv(&[
+        "m.gguf", "-p", "q", "--chain", "big.gguf,Briefly: {reasoning},9",
+        "--chain", "The answer is 1, then 2",
+        "--chain", "Reason,{transcript}",
+        "--chain", "{chain},200",
+    ]);
+    let stages = plan_stages(&args, "m.gguf").unwrap();
+    assert_eq!(stages[1].model, "big.gguf");
+    assert_eq!(stages[1].template, "Briefly: {reasoning}");
+    assert_eq!(stages[1].max_tokens, 9);
+    // Only a model file name splits off a model. A comma inside a template is
+    // text, even when the text before it is a single word.
+    assert_eq!(stages[2].model, "m.gguf");
+    assert_eq!(stages[2].template, "The answer is 1, then 2");
+    assert_eq!(stages[3].model, "m.gguf");
+    assert_eq!(stages[3].template, "Reason,{transcript}");
+    // {chain} is the built-in continuation prompt, and its budget can follow it.
+    assert_eq!(stages[4].template, LOOP_TPL);
+    assert_eq!(stages[4].max_tokens, 200);
+}
+
+#[test]
+fn chain_placeholder_is_only_valid_as_the_whole_chain_value() {
+    // Inside a template {chain} would send the continuation prompt's raw text,
+    // with its own {prompt} and {reasoning} unexpanded, so it is an error.
+    let args = argv(&["m.gguf", "-p", "q", "--output-template", "Answer: {chain}"]);
+    let err = plan_stages(&args, "m.gguf").unwrap_err();
+    assert!(err.contains("unknown placeholder `{chain}`"), "got: {err}");
+}
+
+#[test]
+fn a_chain_template_must_not_be_empty() {
+    let args = argv(&["m.gguf", "-p", "q", "--chain", "big.gguf,"]);
+    assert!(plan_stages(&args, "m.gguf").unwrap_err().contains("empty template"));
+}
+
+#[test]
+fn the_default_answer_reads_the_whole_transcript_after_a_chain() {
+    let args = argv(&["m.gguf", "-p", "q", "--chain", "{chain}"]);
+    let stages = plan_stages(&args, "m.gguf").unwrap();
+    assert_eq!(stages.len(), 3);
+    assert_eq!(stages.last().unwrap().template, ANSWER_TPL);
+    // One reasoning stage keeps the answer prompt dual mode always used.
+    let args = argv(&["m.gguf", "-p", "q", "--reasoner", "r.gguf"]);
+    let stages = plan_stages(&args, "m.gguf").unwrap();
+    assert_eq!(stages.len(), 2);
+    assert_eq!(stages[0].model, "r.gguf");
+    assert_eq!(stages[1].template, OUTPUT_TPL);
+    assert_eq!(stages[1].model, "m.gguf");
+}
+
+#[test]
+fn a_template_that_needs_a_missing_stage_is_refused() {
+    // Stage 1 has nothing before it to summarise. Giving a reasoner template
+    // creates that stage even without --reasoner, so the mistake is caught
+    // before a model loads rather than the template being ignored.
+    let args = argv(&["m.gguf", "-p", "q", "--reasoner-template", "recap {reasoning}"]);
+    let err = plan_stages(&args, "m.gguf").unwrap_err();
+    assert!(err.contains("{reasoning}"), "got: {err}");
+    // The same refusal with --reasoner spelled out.
+    let args = argv(&["m.gguf", "-p", "q", "--reasoner", "m.gguf", "--reasoner-template", "recap {reasoning}"]);
+    assert!(plan_stages(&args, "m.gguf").unwrap_err().contains("{reasoning}"));
+    // A template that only uses what exists is fine.
+    let args = argv(&["m.gguf", "-p", "q", "--reasoner-template", "Think: {prompt}"]);
+    let stages = plan_stages(&args, "m.gguf").unwrap();
+    assert_eq!(stages[0].template, "Think: {prompt}");
+    assert_eq!(stages.len(), 2);
+}
+
+#[test]
+fn the_reasoning_markers_are_available_so_a_thinking_model_can_close_each_stage() {
+    let args = argv(&["m.gguf", "-p", "q", "--reasoner-template", "{thinking}{prompt}", "--output-template", "{no_thinking}{reasoning}"]);
+    let stages = plan_stages(&args, "m.gguf").unwrap();
+    assert_eq!(stages[0].template, "{thinking}{prompt}");
+    assert_eq!(stages[1].template, "{no_thinking}{reasoning}");
+    let filled = expand_template(stages[1].template, &stage_values("q", Some(("thought", "x")))).unwrap();
+    assert_eq!(filled, "<|im_start|>response\nthought");
+}
+
+#[test]
+fn run_finds_its_model_without_a_positional_argument() {
+    // The documented dual invocation used to exit 2: --reasoner's value was
+    // returned as the positional and then re-parsed as a path. Both flag
+    // values are skipped, so the request produces no leftover argument.
+    let with_value = ["-p", "--prompt", "--reasoner", "--output-model", "--chain"];
+    // cmd_run sees the arguments after `run`, so the subcommand word is absent.
+    let args = argv(&["--reasoner", "a.gguf", "--output-model", "b.gguf", "-p", "q"]);
+    assert!(positional(&args, &with_value).is_empty(), "no path should be left over");
+    // The bare positional form still supplies the model, and a stray word is
+    // a mistake rather than a silently ignored second model.
+    assert_eq!(positional(&argv(&["m.gguf", "-p", "q"]), &with_value), vec!["m.gguf"]);
+    assert_eq!(positional(&argv(&["m.gguf", "extra"]), &with_value), vec!["m.gguf", "extra"]);
+}
+
+

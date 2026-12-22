@@ -140,9 +140,12 @@ pub enum Weight {
     Q8_0(Bytes),
     Q2_0(Bytes),
     Q3_0(Bytes),
-    /// A K-quant or IQ block format (`dtype` says which). Q2_K..Q6_K run in the Zig
-    /// kernels; the IQ quants and Q8_K are decoded and multiplied in Rust.
-    K(DType, Bytes),
+    /// Brain-float weights: the top half of an f32, multiplied by f32 activations.
+    Bf16(Bytes),
+    /// Any other block format; `dtype` says which. Q2_K..Q6_K and the legacy
+    /// Q4_1/Q5_0/Q5_1 run in the Zig kernels; the IQ quants, Q8_K, MXFP4 and the
+    /// ternary formats are decoded and multiplied in Rust.
+    Block(DType, Bytes),
     /// A base stream plus the residual stream that refines it.
     Quf { scheme: Quf, base: Box<Weight>, res: Box<Weight> },
 }
@@ -152,11 +155,12 @@ impl Weight {
         match self {
             Weight::F32(_) => DType::F32,
             Weight::F16(_) => DType::F16,
+            Weight::Bf16(_) => DType::Bf16,
             Weight::Q4_0(_) => DType::Q4_0,
             Weight::Q8_0(_) => DType::Q8_0,
             Weight::Q2_0(_) => DType::Q2_0,
             Weight::Q3_0(_) => DType::Q3_0,
-            Weight::K(d, _) => *d,
+            Weight::Block(d, _) => *d,
             // A pair has no single dtype; the base stream is what a reader that
             // ignores the residual would see.
             Weight::Quf { base, .. } => base.dtype(),
@@ -176,15 +180,15 @@ impl Weight {
     pub fn bytes(&self) -> usize {
         match self {
             Weight::F32(v) => v.len() * 4,
-            Weight::F16(v) | Weight::Q4_0(v) | Weight::Q8_0(v) | Weight::Q2_0(v) | Weight::Q3_0(v) | Weight::K(_, v) => v.len(),
+            Weight::F16(v) | Weight::Bf16(v) | Weight::Q4_0(v) | Weight::Q8_0(v) | Weight::Q2_0(v) | Weight::Q3_0(v) | Weight::Block(_, v) => v.len(),
             Weight::Quf { base, res, .. } => base.bytes() + res.bytes(),
         }
     }
 
-    /// The raw quantized bytes of a single-stage format.
+    /// The raw stored bytes of a single-stage format.
     pub fn raw(&self) -> Option<&[u8]> {
         match self {
-            Weight::Q4_0(v) | Weight::Q8_0(v) | Weight::Q2_0(v) | Weight::Q3_0(v) | Weight::F16(v) | Weight::K(_, v) => Some(v),
+            Weight::Q4_0(v) | Weight::Q8_0(v) | Weight::Q2_0(v) | Weight::Q3_0(v) | Weight::F16(v) | Weight::Bf16(v) | Weight::Block(_, v) => Some(v),
             _ => None,
         }
     }
@@ -199,20 +203,37 @@ pub struct Tensor {
 
 impl Tensor {
     pub fn load(g: &Gguf, info: &TensorInfo) -> Result<Tensor, String> {
-        if !info.dtype.supported() {
-            return Err(format!(
-                "tensor `{}` uses {} which this build does not decode yet \
-                 (supported: f32, f16, q2_0, q3_0, q4_0, q8_0, q2_k..q8_k, iq1_s..iq4_xs, and QUF pairs)",
-                info.name,
-                info.dtype.name()
-            ));
+        // Checked before the bytes are sliced: a format this build cannot decode
+        // has no size it can trust, so its slice could run off the file.
+        Tensor::check_supported(&info.name, info.dtype)?;
+        Tensor::from_bytes(&info.name, info.dtype, info.rows(), info.cols(), g.tensor_view(info))
+    }
+
+    /// Fails with the reason when this build cannot decode `dtype`.
+    pub fn check_supported(name: &str, dtype: DType) -> Result<(), String> {
+        if dtype.supported() {
+            return Ok(());
         }
-        let raw = g.tensor_view(info);
-        let cols = info.cols();
-        let rows = info.rows();
-        let expected = info.dtype.row_bytes(cols) * rows;
-        assert_eq!(raw.len(), expected, "tensor `{}` size mismatch", info.name);
-        let w = match info.dtype {
+        Err(format!(
+            "tensor `{name}` uses {} which this build does not decode yet \
+             (supported: f32, f16, bf16, q2_0, q3_0, q4_0, q4_1, q5_0, q5_1, q8_0, q2_k..q8_k, \
+              iq1_s..iq4_xs, mxfp4, tq1_0, tq2_0, and QUF pairs)",
+            dtype.name()
+        ))
+    }
+
+    /// A tensor of `rows` rows of `cols` values stored in `dtype`, back to back
+    /// in `raw`. Streaming readers build one of these per chunk of rows; the
+    /// bytes are copied, because the caller reuses its scratch buffer.
+    pub fn from_raw(name: &str, dtype: DType, rows: usize, cols: usize, raw: &[u8]) -> Result<Tensor, String> {
+        Tensor::from_bytes(name, dtype, rows, cols, Bytes::from(raw.to_vec()))
+    }
+
+    /// The zero-copy form of [`Tensor::from_raw`]: the tensor views `raw` in place.
+    pub fn from_bytes(name: &str, dtype: DType, rows: usize, cols: usize, raw: Bytes) -> Result<Tensor, String> {
+        Tensor::check_supported(name, dtype)?;
+        assert_eq!(raw.len(), dtype.row_bytes(cols) * rows, "tensor `{name}` size mismatch");
+        let w = match dtype {
             DType::F32 => Weight::F32(
                 raw.as_chunks::<4>()
                     .0
@@ -221,14 +242,15 @@ impl Tensor {
                     .collect(),
             ),
             DType::F16 => Weight::F16(raw),
+            DType::Bf16 => Weight::Bf16(raw),
             DType::Q4_0 => Weight::Q4_0(raw),
             DType::Q8_0 => Weight::Q8_0(raw),
             DType::Q2_0 => Weight::Q2_0(raw),
             DType::Q3_0 => Weight::Q3_0(raw),
-            d if d.is_k() || d.decoded_in_rust() => Weight::K(d, raw),
+            d if d.is_legacy() || d.is_k() || d.decoded_in_rust() => Weight::Block(d, raw),
             _ => unreachable!(),
         };
-        Ok(Tensor { name: info.name.clone(), rows, cols, w })
+        Ok(Tensor { name: name.to_string(), rows, cols, w })
     }
 
     /// One row dequantized to f32 (embeddings, norms).
@@ -278,7 +300,13 @@ impl Tensor {
                     &mut out[..cols],
                 );
             }
-            Weight::K(d, v) => {
+            Weight::Bf16(v) => {
+                for (i, y) in out[..cols].iter_mut().enumerate() {
+                    let o = row * cols * 2 + i * 2;
+                    *y = bf16_to_f32(u16::from_le_bytes([v[o], v[o + 1]]));
+                }
+            }
+            Weight::Block(d, v) => {
                 let row_bytes = d.row_bytes(cols);
                 let raw = &v[row * row_bytes..row * row_bytes + row_bytes];
                 if d.is_k() {
@@ -302,6 +330,11 @@ impl Tensor {
             }
         }
     }
+}
+
+/// bfloat16 is the top half of an f32: widening it is a shift, and it is exact.
+pub fn bf16_to_f32(h: u16) -> f32 {
+    f32::from_bits((h as u32) << 16)
 }
 
 pub fn f16_to_f32(h: u16) -> f32 {

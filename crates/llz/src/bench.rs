@@ -4,6 +4,8 @@
 
 use crate::backend::cpu::{gemv_ref, quantize_q4_0, quf_encode, Cpu};
 use crate::backend::opencl::OpenCl;
+use crate::gguf::DType;
+use crate::kquant::fill_finite;
 use crate::model::{GenParams, Model, Runner};
 use crate::tensor::{Quf, Tensor, Weight};
 use std::time::Instant;
@@ -101,6 +103,74 @@ pub fn quf_kernels_sized(threads: usize, rows: usize, cols: usize) -> Vec<Kernel
             max_err,
         },
     ]
+}
+
+/// GEMV on one `rows` x `cols` shape for every weight format the runtime runs,
+/// at one thread and at `threads`. "zig" formats run the SIMD kernels; "rust"
+/// formats decode in scalar code. `speedup` is each row's rate relative to Q4_0
+/// at the same thread count, so 0.5x is half as fast as Q4_0.
+pub fn formats_sized(threads: usize, rows: usize, cols: usize) -> Vec<KernelRow> {
+    let mut seed = 0x51ed_270bu64;
+    let wf: Vec<f32> = (0..rows * cols).map(|_| rng(&mut seed)).collect();
+    let x: Vec<f32> = (0..cols).map(|_| rng(&mut seed)).collect();
+    let bf16: Vec<u8> = wf.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
+    // Q4_0 first: it is the baseline every other row's speedup is taken against.
+    let mut weights = vec![
+        ("q4_0 (zig)".to_string(), Weight::Q4_0(quantize_q4_0(&wf).into())),
+        ("bf16 (zig)".to_string(), Weight::Bf16(bf16.into())),
+    ];
+    for dtype in [
+        DType::Q4_1,
+        DType::Q5_0,
+        DType::Q5_1,
+        DType::Q4K,
+        DType::IQ4NL,
+        DType::IQ4XS,
+        DType::Mxfp4,
+        DType::Tq1_0,
+        DType::Tq2_0,
+        DType::Q8K,
+        // The IQ1-IQ3 families still multiply in scalar Rust; these rows show the gap.
+        DType::IQ2XXS,
+        DType::IQ1S,
+    ] {
+        let raw = fill_finite(dtype, 0x2468_ace1, rows * dtype.row_bytes(cols));
+        let path = if dtype.decoded_in_rust() && !dtype.is_intq() { "rust" } else { "zig" };
+        weights.push((format!("{} ({path})", dtype.name()), Weight::Block(dtype, raw.into())));
+    }
+
+    let flops = 2.0 * rows as f64 * cols as f64;
+    let cpu1 = Cpu::new(1);
+    let cpun = Cpu::new(threads);
+    let mut y = vec![0.0f32; rows];
+    let mut yn = vec![0.0f32; rows];
+    let mut scratch = vec![0u8; cols / 32 * 34];
+    let mut times = Vec::with_capacity(weights.len());
+    for (label, weight) in weights {
+        let t = Tensor { name: "bench-format".into(), rows, cols, w: weight };
+        let ms1 = best_of(3, || cpu1.gemv(&t, &x, &mut y, &mut scratch)) * 1000.0;
+        let msn = best_of(3, || cpun.gemv(&t, &x, &mut yn, &mut scratch)) * 1000.0;
+        times.push((label, ms1, msn));
+    }
+    let (base1, basen) = (times[0].1, times[0].2);
+    let mut out = Vec::new();
+    for (label, ms1, msn) in times {
+        out.push(KernelRow {
+            label: format!("{label}, 1 thread"),
+            ms: ms1,
+            gflops: flops / ms1 / 1e6,
+            speedup: base1 / ms1,
+            max_err: 0.0,
+        });
+        out.push(KernelRow {
+            label: format!("{label}, {threads} threads"),
+            ms: msn,
+            gflops: flops / msn / 1e6,
+            speedup: basen / msn,
+            max_err: 0.0,
+        });
+    }
+    out
 }
 
 /// Q4_0 GEMV: kernels (1 thread, N threads) versus the scalar reference,
