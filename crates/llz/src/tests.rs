@@ -3,7 +3,12 @@
 use crate::gguf::{Gguf, Value};
 use crate::json::Json;
 use crate::tensor::{f16_to_f32, f32_to_f16};
+use crate::agents::{self, Dialect, Event, Phase, Shape, AGENT_BUDGET_BYTES};
+use crate::gguf::DType;
+use crate::model::{Config, GenParams, Model, Runner};
+use crate::serve::ChatTemplate;
 use crate::{expand_template, plan_stages, positional, stage_values, ANSWER_TPL, LOOP_TPL, OUTPUT_TPL, REASONER_TPL};
+use std::sync::Arc;
 
 #[test]
 fn json_roundtrip() {
@@ -966,5 +971,185 @@ fn run_finds_its_model_without_a_positional_argument() {
     // a mistake rather than a silently ignored second model.
     assert_eq!(positional(&argv(&["m.gguf", "-p", "q"]), &with_value), vec!["m.gguf"]);
     assert_eq!(positional(&argv(&["m.gguf", "extra"]), &with_value), vec!["m.gguf", "extra"]);
+}
+
+// ---------------------------------------------------------------- multi-agent
+
+const TINY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/tiny-q4_0-quf12r.quf");
+
+/// Qwen3-1.7B's shape, for the budget: 28 layers and 8 KV heads of 128.
+fn qwen3_1_7b() -> Config {
+    Config {
+        arch: "qwen3".into(),
+        name: "Qwen3 1.7B".into(),
+        n_layer: 28,
+        n_head: 16,
+        n_head_kv: 8,
+        n_embd: 2048,
+        n_ff: 6144,
+        n_ctx_train: 40960,
+        vocab: 151936,
+        head_dim: 128,
+        qk_norm: true,
+        rope_neox: true,
+        plan: (0..28).collect(),
+        kv_slots: 28,
+        rope_theta: 1_000_000.0,
+        eps: 1e-6,
+        file_bytes: 0,
+        params: 1_720_000_000,
+        dtype: DType::Q8_0,
+        bos: 151643,
+        eos: 151645,
+    }
+}
+
+#[test]
+fn the_agent_budget_refuses_two_f32_agents_and_names_a_context_that_fits() {
+    let cfg = qwen3_1_7b();
+    // One agent's f32 cache at 2048 tokens is about 470 MB, so it fits the budget.
+    assert!(agents::check_budget(&cfg, 8, 2048, 1, false).is_ok());
+    // Two of them do not.
+    let err = agents::check_budget(&cfg, 8, 2048, 2, false).unwrap_err();
+    // The refusal names the largest context that does fit two agents, and that
+    // context really does fit, while one more token does not.
+    let largest = (1..=2048)
+        .filter(|&c| agents::extra_bytes(&cfg, 8, c, 2, false) <= AGENT_BUDGET_BYTES)
+        .max()
+        .expect("some context fits two agents");
+    assert!(err.contains(&format!("use --ctx {largest} or less")), "got: {err}");
+    assert!(agents::extra_bytes(&cfg, 8, largest + 1, 2, false) > AGENT_BUDGET_BYTES);
+}
+
+#[test]
+fn the_quantized_cache_fits_more_agents_under_the_same_budget() {
+    let cfg = qwen3_1_7b();
+    assert!(agents::check_budget(&cfg, 8, 2048, 4, true).is_ok());
+    assert!(agents::check_budget(&cfg, 8, 2048, 4, false).is_err());
+}
+
+#[test]
+fn a_run_shape_that_cannot_happen_is_refused_before_loading() {
+    let ok = Shape { agents: 3, rounds: 2, agent_tokens: 128, answer_tokens: 64 };
+    assert!(ok.validate().is_ok());
+    assert!(Shape { agents: 1, ..ok }.validate().unwrap_err().contains("2 to 16"));
+    assert!(Shape { agents: 17, ..ok }.validate().is_err());
+    assert!(Shape { rounds: 0, ..ok }.validate().unwrap_err().contains("--agent-rounds"));
+    assert!(Shape { agent_tokens: 0, ..ok }.validate().is_err());
+    assert!(Shape { answer_tokens: 0, ..ok }.validate().is_err());
+}
+
+#[test]
+fn agents_share_one_copy_of_the_weights() {
+    let model = Arc::new(Model::load(TINY, 1).expect("tiny fixture loads"));
+    let runners: Vec<Runner> = (0..3).map(|_| Runner::new_shared(Arc::clone(&model), 128)).collect();
+    // Three runners and this handle, all on one set of weights.
+    assert_eq!(Arc::strong_count(&model), 4);
+    drop(runners);
+    assert_eq!(Arc::strong_count(&model), 1);
+}
+
+#[test]
+fn a_continued_turn_extends_the_cache_and_generate_starts_over() {
+    let mut r = Runner::new(Model::load(TINY, 1).expect("tiny fixture loads"), 128);
+    let no_tokens = GenParams { max_tokens: 0, ..GenParams::default() };
+    r.continue_until(&[1, 5, 6], &no_tokens, |_| false, |_| {});
+    assert_eq!(r.pos, 3);
+    r.continue_until(&[7, 8], &no_tokens, |_| false, |_| {});
+    assert_eq!(r.pos, 5, "the second turn is appended, not reset");
+    r.generate_until(&[1, 5], &no_tokens, |_| false, |_| {});
+    assert_eq!(r.pos, 2, "generate_until still starts from an empty cache");
+}
+
+#[test]
+fn a_prompt_that_cannot_fit_is_refused_by_the_check_before_any_turn() {
+    let model = Model::load(TINY, 1).expect("tiny fixture loads");
+    let big = Shape { agents: 4, rounds: 3, agent_tokens: 128, answer_tokens: 64 };
+    let err = agents::check_context(&model.tok, None, "task", &big, 512).unwrap_err();
+    assert!(err.contains("raise --ctx to at least"), "got: {err}");
+    let small = Shape { agents: 2, rounds: 1, agent_tokens: 2, answer_tokens: 2 };
+    assert!(agents::check_context(&model.tok, None, "task", &small, 4096).is_ok());
+}
+
+#[test]
+fn a_turn_that_would_overflow_its_context_is_an_error_not_a_panic() {
+    let model = Arc::new(Model::load(TINY, 1).expect("tiny fixture loads"));
+    let mut runners = vec![Runner::new_shared(Arc::clone(&model), 64), Runner::new_shared(Arc::clone(&model), 64)];
+    let shape = Shape { agents: 2, rounds: 1, agent_tokens: 4, answer_tokens: 4 };
+    let task = "word ".repeat(200);
+    let err = agents::run(&mut runners, &model.tok, &task, &shape, &GenParams::default(), None, &mut |_| {}).unwrap_err();
+    assert!(err.contains("raise --ctx"), "got: {err}");
+}
+
+#[test]
+fn the_lead_plans_the_workers_report_and_the_lead_answers_in_order() {
+    let model = Arc::new(Model::load(TINY, 1).expect("tiny fixture loads"));
+    let mut runners: Vec<Runner> = (0..3).map(|_| Runner::new_shared(Arc::clone(&model), 512)).collect();
+    let shape = Shape { agents: 3, rounds: 2, agent_tokens: 3, answer_tokens: 3 };
+    let mut starts = Vec::new();
+    let result = agents::run(&mut runners, &model.tok, "x", &shape, &GenParams::default(), None, &mut |ev| {
+        if let Event::Start { agent, phase, .. } = ev {
+            starts.push((agent, phase));
+        }
+    });
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        starts,
+        vec![
+            (0, Phase::Plan),
+            (1, Phase::Work(1)),
+            (2, Phase::Work(1)),
+            (0, Phase::Review(1)),
+            (1, Phase::Work(2)),
+            (2, Phase::Work(2)),
+            (0, Phase::Answer),
+        ]
+    );
+}
+
+#[test]
+fn a_chat_turn_is_a_user_message_and_a_continued_one_closes_the_last() {
+    let chatml = Some(Dialect { template: ChatTemplate::ChatMl, no_thinking: false });
+    assert_eq!(
+        agents::segment(chatml, false, "hi"),
+        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+    );
+    assert_eq!(
+        agents::segment(chatml, true, "hi"),
+        "<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+    );
+    assert_eq!(agents::segment(None, true, "hi"), "hi");
+}
+
+#[test]
+fn thinking_off_opens_each_assistant_turn_with_the_empty_think_block() {
+    let quiet = Some(Dialect { template: ChatTemplate::ChatMl, no_thinking: true });
+    assert_eq!(
+        agents::segment(quiet, false, "hi"),
+        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    );
+}
+
+#[test]
+fn chat_turns_run_to_completion_over_a_template() {
+    let model = Arc::new(Model::load(TINY, 1).expect("tiny fixture loads"));
+    let mut runners: Vec<Runner> = (0..2).map(|_| Runner::new_shared(Arc::clone(&model), 512)).collect();
+    let shape = Shape { agents: 2, rounds: 1, agent_tokens: 3, answer_tokens: 3 };
+    let mut starts = Vec::new();
+    let result = agents::run(
+        &mut runners,
+        &model.tok,
+        "x",
+        &shape,
+        &GenParams::default(),
+        Some(Dialect { template: ChatTemplate::ChatMl, no_thinking: false }),
+        &mut |ev| {
+            if let Event::Start { agent, phase, .. } = ev {
+                starts.push((agent, phase));
+            }
+        },
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(starts, vec![(0, Phase::Plan), (1, Phase::Work(1)), (0, Phase::Answer)]);
 }
 

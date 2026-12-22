@@ -75,6 +75,29 @@ Stages stream to stderr and stdout carries the answer, so redirection still work
 build/llz.exe run models/m.gguf -p "question" -n 256 --chain '{chain}' > answer.txt
 ```
 
+## Several agents on one model
+
+`--multi-agent N` runs N agents over one copy of the weights. Agent 1 leads: it splits
+the task and gives each other agent its directions. Agents 2..N carry them out and
+report back, the lead directs the next round, and after the last one it writes the
+answer. Each agent keeps its own conversation, so the lead's review sees every report.
+
+```bash
+build/llz.exe run models/qwen3-1.7b-q8_0.gguf -p "Why is the sky blue?" \
+    --multi-agent 3 --agent-rounds 2 --agent-tokens 128 --ctx 2048 --kv-iquf -n 256
+```
+
+The weights are read once. Each agent adds only its own KV cache and scratch, and the
+run as a whole may take at most 700 MB beyond the model. That check runs before any
+agent state is built; a refused run names the largest `--ctx` that fits, and the most
+agents that fit. A Qwen3-1.7B f32 cache is 224 KiB per token for each agent, so one
+agent fits at `--ctx 2048` and two need a shorter context. `--kv-iquf` is about 4.5x
+smaller and fits three agents at 2048.
+
+Turns are messages in the model's chat template when the GGUF has one, and Qwen3's
+thinking is switched off for them so the few tokens a turn gets go to the work. Agents
+take turns on the shared thread pool, so only one generates at a time.
+
 ## Performance
 
 Decode throughput on one AVX2 laptop CPU, 4 threads, short prompts, measured
