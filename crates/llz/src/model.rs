@@ -428,6 +428,7 @@ pub struct Scratch {
     gate: Vec<f32>,
     up: Vec<f32>,
     ff: Vec<f32>,
+    ffq8: Vec<u8>,
     pub logits: Vec<f32>,
     q8: Vec<u8>,
     scores: Vec<f32>,
@@ -790,6 +791,7 @@ impl Runner {
             gate: vec![0.0; ff],
             up: vec![0.0; ff],
             ff: vec![0.0; ff],
+            ffq8: vec![0u8; ff / 32 * 34 + 64],
             logits: vec![0.0; vocab],
             q8: vec![0u8; n_embd.max(ff).max(n_head * head_dim) / 32 * 34 + 64],
             // One score region per head, so decode attention can run heads in parallel.
@@ -1326,17 +1328,26 @@ impl Runner {
 
                 let gw = get(&p("ffn_gate.weight"));
                 let uw = get(&p("ffn_up.weight"));
+                let dw = get(&p("ffn_down.weight"));
                 cpu.rmsnorm(&s.x, &get(&p("ffn_norm.weight")).row_cow(0), &mut s.xn, eps);
-                if fused_swiglu && cpu.is_quantized(gw) && cpu.is_quantized(uw) {
+                if fused_swiglu && cpu.gate_up_fusable(gw, uw) && cpu.is_block_quantized(dw) {
+                    // Gate, up, SwiGLU and the down projection's activation quantize in
+                    // one pool round; down then reads the Q8_0 product directly.
                     cpu.quantize_act(&s.xn, &mut s.q8);
-                    let mut outs: [&mut [f32]; 2] = [&mut s.gate, &mut s.up];
-                    cpu.gemv_multi_prepared(&[gw, uw], &s.q8, &mut outs);
+                    cpu.gemv_gate_up_silu(gw, uw, &s.q8, &mut s.gate, &mut s.up, &mut s.ff, &mut s.ffq8);
+                    cpu.gemv_prepared(dw, &s.ffq8, &mut s.proj);
                 } else {
-                    cpu.gemv(gw, &s.xn, &mut s.gate, &mut s.q8);
-                    cpu.gemv(uw, &s.xn, &mut s.up, &mut s.q8);
+                    if fused_swiglu && cpu.is_quantized(gw) && cpu.is_quantized(uw) {
+                        cpu.quantize_act(&s.xn, &mut s.q8);
+                        let mut outs: [&mut [f32]; 2] = [&mut s.gate, &mut s.up];
+                        cpu.gemv_multi_prepared(&[gw, uw], &s.q8, &mut outs);
+                    } else {
+                        cpu.gemv(gw, &s.xn, &mut s.gate, &mut s.q8);
+                        cpu.gemv(uw, &s.xn, &mut s.up, &mut s.q8);
+                    }
+                    cpu.silu_mul(&mut s.gate, &s.up, &mut s.ff);
+                    cpu.gemv(dw, &s.ff, &mut s.proj, &mut s.q8);
                 }
-                cpu.silu_mul(&mut s.gate, &s.up, &mut s.ff);
-                cpu.gemv(get(&p("ffn_down.weight")), &s.ff, &mut s.proj, &mut s.q8);
                 cpu.add_inplace(&mut s.x, &s.proj);
                 tick.mark(7); // ffn
             }
