@@ -11,6 +11,7 @@ mod model;
 mod quf;
 mod sampler;
 mod serve;
+mod stream;
 mod tensor;
 mod tokenizer;
 mod unicode;

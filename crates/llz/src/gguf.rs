@@ -125,16 +125,6 @@ impl DType {
     }
 
     /// Bytes per element, or bytes per 32-element block for the block formats.
-    /// Bytes per scalar element for dense float types.
-    /// Block formats return 1; use row_bytes for exact storage accounting.
-    pub fn element_bytes(&self) -> usize {
-        match self {
-            DType::F32 => 4,
-            DType::F16 | DType::Bf16 => 2,
-            _ => 1,
-        }
-    }
-
     pub fn row_bytes(&self, n: usize) -> usize {
         match self {
             DType::F32 => n * 4,
@@ -564,56 +554,35 @@ impl<'a> Cursor<'a> {
     }
 }
 
-pub struct Gguf {
+/// The metadata, tensor table and data placement of a model file: everything a
+/// reader needs before it touches tensor data. It is parsed from the leading
+/// bytes of the file, so a streaming reader never has to hold the whole image.
+pub struct Header {
     pub version: u32,
     /// `Some(scheme)` when the bytes came from a `.quf` container.
     pub quf: Option<u32>,
     pub kv: Vec<(String, Value)>,
     pub tensors: Vec<TensorInfo>,
-    /// Offset just past the metadata block. A writer can copy `bytes[..kv_end]`
-    /// verbatim and only patch the tensor count, which keeps every metadata
-    /// value (tokenizer tables included) byte-identical to the source.
+    /// Offset just past the metadata block. See [`Gguf::kv_end`].
     pub kv_end: usize,
     pub data_start: usize,
     pub alignment: usize,
-    pub bytes: Vec<u8>,
 }
 
-impl Gguf {
-    /// Open and parse a model image. Every failure — unreadable file, oversized
-    /// file, corrupt header — comes back as a message the caller prints and then
-    /// exits 1. Nothing here panics on untrusted input, which is the whole point
-    /// of the validation below; a panic would take the message with it.
-    ///
-    /// The message does not repeat the path: callers own the `file: reason`
-    /// formatting so it appears exactly once.
-    pub fn open(path: &str) -> Result<Gguf, String> {
-        // Reading the image whole is the design, so the size is the resource.
-        // Cap it: a corrupt or hostile file should be a clean error, not an
-        // allocation that takes the machine down with it.
-        const MAX_BYTES: u64 = 64 << 30;
-        let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-        if len > MAX_BYTES {
-            return Err(format!(
-                "{len} bytes is larger than the {MAX_BYTES}-byte model limit"
-            ));
+impl Header {
+    /// Parse a GGUF or QUF header. `prefix` holds the first bytes of a file that
+    /// is `file_len` bytes long, and must contain the whole header. Tensor
+    /// extents are checked against `file_len`, so the data may lie past the
+    /// prefix. Failures are errors, never panics, for the reasons [`Gguf::open`]
+    /// gives.
+    pub fn parse(prefix: &[u8], file_len: u64) -> Result<Header, String> {
+        if Gguf::is_quf(prefix) {
+            return Header::parse_quf(prefix, file_len);
         }
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        Gguf::parse(bytes)
-    }
-
-    pub fn is_quf(bytes: &[u8]) -> bool {
-        bytes.len() >= 4 && &bytes[0..4] == QUF_MAGIC
-    }
-
-    pub fn parse(bytes: Vec<u8>) -> Result<Gguf, String> {
-        if Gguf::is_quf(&bytes) {
-            return Gguf::parse_quf(bytes);
-        }
-        if bytes.len() < GGUF_HEADER_LEN || &bytes[0..4] != GGUF_MAGIC {
+        if prefix.len() < GGUF_HEADER_LEN || &prefix[0..4] != GGUF_MAGIC {
             return Err("not a GGUF or QUF file (bad magic)".into());
         }
-        let mut c = Cursor::new(&bytes);
+        let mut c = Cursor::new(prefix);
         c.pos = 4;
         let version = c.u32()?;
         if !(2..=3).contains(&version) {
@@ -656,9 +625,19 @@ impl Gguf {
         }
 
         let cursor_pos = c.pos;
-        let mut g = Gguf { version, quf: None, kv, tensors, kv_end, data_start: 0, alignment: 32, bytes };
-        Gguf::finish_layout(&mut g, cursor_pos)?;
-        Ok(g)
+        let mut h = Header { version, quf: None, kv, tensors, kv_end, data_start: 0, alignment: 32 };
+        h.finish_layout(cursor_pos, file_len)?;
+        Ok(h)
+    }
+
+    /// The value of a metadata key, if the file sets it.
+    fn get(&self, key: &str) -> Option<&Value> {
+        self.kv.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    /// The model architecture name, `unknown` when the file does not say.
+    pub fn arch(&self) -> &str {
+        self.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("unknown")
     }
 
     /// Tail shared by both parsers: resolve `general.alignment`, then place
@@ -667,40 +646,39 @@ impl Gguf {
     /// One implementation rather than two, because this is the arithmetic that
     /// turns a file-declared number into an offset: two copies drift, and the
     /// GGUF and QUF paths must not disagree about where data starts.
-    fn finish_layout(g: &mut Gguf, cursor_pos: usize) -> Result<(), String> {
+    fn finish_layout(&mut self, cursor_pos: usize, file_len: u64) -> Result<(), String> {
         // A divisor and a shift amount: zero divides, a value past the end of
         // the file can only be corruption, and a non-power of two puts tensor
         // data where no writer put it. Any power of two the file can hold is
         // accepted, so a legitimately large alignment is not rejected by an
         // arbitrary cap.
-        let alignment = match g.get("general.alignment").and_then(|v| v.as_u64()) {
+        let alignment = match self.get("general.alignment").and_then(|v| v.as_u64()) {
             Some(a) => {
-                let len = g.bytes.len() as u64;
-                if a == 0 || !a.is_power_of_two() || a > len {
+                if a == 0 || !a.is_power_of_two() || a > file_len {
                     return Err(format!(
-                        "general.alignment {a} is not a power of two within the {len}-byte file"
+                        "general.alignment {a} is not a power of two within the {file_len}-byte file"
                     ));
                 }
                 a as usize
             }
-            None => g.alignment,
+            None => self.alignment,
         };
-        g.alignment = alignment;
-        g.data_start = cursor_pos.div_ceil(alignment) * alignment;
-        Gguf::validate_layout(g)
+        self.alignment = alignment;
+        self.data_start = cursor_pos.div_ceil(alignment) * alignment;
+        self.validate_layout(file_len)
     }
 
     /// A tensor must lie inside the file and have dimensions its format can
-    /// address. Run before anyone slices `bytes`: without it a crafted offset
-    /// or a zero column count turns a load into a panic.
-    fn validate_layout(g: &Gguf) -> Result<(), String> {
+    /// address. Run before anyone slices or reads the data: without it a crafted
+    /// offset or a zero column count turns a load into a panic.
+    fn validate_layout(&self, file_len: u64) -> Result<(), String> {
         // Tensor arithmetic happens in usize (`row_bytes` multiplies by 4,
         // `TensorInfo::rows` multiplies the dims) and every dim is a u64. Bound
         // the product by what actually fits rather than by a guessed model
         // size, so a legitimate tensor is never rejected for being large.
         const MAX_ELEMS: u128 = usize::MAX as u128 / 8;
-        let end = g.bytes.len() as u128;
-        for t in &g.tensors {
+        let end = file_len as u128;
+        for t in &self.tensors {
             if t.dims.is_empty() {
                 return Err(format!("tensor `{}` declares no dimension", t.name));
             }
@@ -731,7 +709,7 @@ impl Gguf {
             let rows = elems / cols;
             let row_bytes = t.dtype.row_bytes(cols as usize) as u128;
             let size = row_bytes.saturating_mul(rows);
-            let start = g.data_start as u128 + t.offset as u128;
+            let start = self.data_start as u128 + t.offset as u128;
             if start + size > end {
                 return Err(format!(
                     "tensor `{}` needs bytes {start}..{} but the file is {end} bytes",
@@ -743,13 +721,13 @@ impl Gguf {
         Ok(())
     }
 
-    /// Read a `.quf` image: header with the scheme, GGUF metadata, then one
-    /// record per weight listing both streams.
-    fn parse_quf(bytes: Vec<u8>) -> Result<Gguf, String> {
-        if bytes.len() < QUF_HEADER_LEN {
+    /// Read a `.quf` header: the scheme, GGUF metadata, then one record per
+    /// weight listing both streams.
+    fn parse_quf(prefix: &[u8], file_len: u64) -> Result<Header, String> {
+        if prefix.len() < QUF_HEADER_LEN {
             return Err("not a QUF file (truncated header)".into());
         }
-        let mut c = Cursor::new(&bytes);
+        let mut c = Cursor::new(prefix);
         c.pos = 4;
         let version = c.u32()?;
         if version != 1 {
@@ -807,9 +785,67 @@ impl Gguf {
         }
 
         let cursor_pos = c.pos;
-        let mut g = Gguf { version: 3, quf: Some(scheme), kv, tensors, kv_end, data_start: 0, alignment: 32, bytes };
-        Gguf::finish_layout(&mut g, cursor_pos)?;
-        Ok(g)
+        let mut h = Header { version: 3, quf: Some(scheme), kv, tensors, kv_end, data_start: 0, alignment: 32 };
+        h.finish_layout(cursor_pos, file_len)?;
+        Ok(h)
+    }
+}
+
+pub struct Gguf {
+    pub version: u32,
+    /// `Some(scheme)` when the bytes came from a `.quf` container.
+    pub quf: Option<u32>,
+    pub kv: Vec<(String, Value)>,
+    pub tensors: Vec<TensorInfo>,
+    /// Offset just past the metadata block. A writer can copy `bytes[..kv_end]`
+    /// verbatim and only patch the tensor count, which keeps every metadata
+    /// value (tokenizer tables included) byte-identical to the source.
+    pub kv_end: usize,
+    pub data_start: usize,
+    pub alignment: usize,
+    pub bytes: Vec<u8>,
+}
+
+impl Gguf {
+    /// Open and parse a model image. Every failure — unreadable file, oversized
+    /// file, corrupt header — comes back as a message the caller prints and then
+    /// exits 1. Nothing here panics on untrusted input, which is the whole point
+    /// of the validation below; a panic would take the message with it.
+    ///
+    /// The message does not repeat the path: callers own the `file: reason`
+    /// formatting so it appears exactly once.
+    pub fn open(path: &str) -> Result<Gguf, String> {
+        // Reading the image whole is the design, so the size is the resource.
+        // Cap it: a corrupt or hostile file should be a clean error, not an
+        // allocation that takes the machine down with it.
+        const MAX_BYTES: u64 = 64 << 30;
+        let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+        if len > MAX_BYTES {
+            return Err(format!(
+                "{len} bytes is larger than the {MAX_BYTES}-byte model limit"
+            ));
+        }
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        Gguf::parse(bytes)
+    }
+
+    pub fn is_quf(bytes: &[u8]) -> bool {
+        bytes.len() >= 4 && &bytes[0..4] == QUF_MAGIC
+    }
+
+    /// Parse a model image held whole in memory. See [`Header::parse`].
+    pub fn parse(bytes: Vec<u8>) -> Result<Gguf, String> {
+        let h = Header::parse(&bytes, bytes.len() as u64)?;
+        Ok(Gguf {
+            version: h.version,
+            quf: h.quf,
+            kv: h.kv,
+            tensors: h.tensors,
+            kv_end: h.kv_end,
+            data_start: h.data_start,
+            alignment: h.alignment,
+            bytes,
+        })
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
