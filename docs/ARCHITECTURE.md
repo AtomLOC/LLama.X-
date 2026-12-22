@@ -99,7 +99,8 @@ looped one:
 4. append `k`, `v` to this application's cache at `pos` (one cache per
    application, so a repeated block sees its own history each round)
 5. per query head: `attn_head` (scores, softmax, weighted V) with GQA mapping
-   `kv = h * n_kv / n_head`
+   `kv = h * n_kv / n_head`; from 128 cached positions the heads are dealt out over
+   the pool, each with its own output and score region
 6. `x += Wo·attn`
 7. `rmsnorm(x, ffn_norm)`, `gate = Wg·xn`, `up = Wu·xn`, `h = silu(gate)*up`,
    `x += Wd·h`
@@ -107,13 +108,30 @@ looped one:
 Then the final norm and the output projection (tied to `token_embd.weight` when
 `output.weight` is absent, as in TinyLlama).
 
+## Sampling
+
+The repetition penalty divides each positive logit (and multiplies each negative
+one) by `repeat_penalty` once per distinct token in the last 64 tokens of the
+context, which is llama.cpp's `repeat_last_n` default. Counting repeats instead
+would compound the penalty: a word seen ten times would lose 1.1^10. Top-k is
+selected in one pass over the vocabulary, and temperature, top-p and the draw run
+on the survivors only. Equal logits resolve to the lower token id.
+
 ## Threading
 
-A persistent pool of `min(cores, requested)` workers sits on a channel; a wide
-GEMV is split into one job per worker, each calling the kernel on its own row
-range, and the caller waits on a barrier. Work below `LLZ_PAR_THRESHOLD`
-(default 512K multiply-adds) stays single-threaded because waking the pool costs
-more than the arithmetic. `LLZ_PAR_THRESHOLD` is overridable for tuning.
+A persistent pool of `min(cores, requested)` workers spins on a generation counter
+instead of sleeping on a channel, so a dispatch is a few stores and one increment,
+and the calling thread works alongside the workers. A GEMV is cut into
+`LLZ_CHUNKS` chunks per thread (default 4), which workers claim from a shared
+counter, so one slow efficiency core cannot hold up the round. Work below
+`LLZ_PAR_THRESHOLD` (default 2^17 multiply-adds) stays single-threaded, because even
+a spin-wait round costs more than a small matrix. An idle worker spins `LLZ_SPIN`
+times (default 100) before it yields the CPU.
+
+Batched prefill attention (from 32 prompt tokens) and decode attention (from 128
+cached positions, `LLZ_ATTN_MIN_CTX`) share the pool through the same callback
+barrier. Their tasks are whole heads or whole tokens, so no two tasks write the same
+memory and the output is bit-identical to the serial loop.
 
 Measured behaviour: the pool helps on cache-resident matrices
 (22x over scalar at 36 MiB) but a 138 MiB Q8_0 model pass is DRAM-bound, so the

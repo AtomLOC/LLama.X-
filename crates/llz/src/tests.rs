@@ -434,6 +434,82 @@ fn sampler_is_deterministic_and_respects_top_k() {
     assert_eq!(greedy.sample(&mut logits.clone(), &[]), 3);
 }
 
+/// A token repeated in the penalty window is penalized once, not once per copy.
+/// Token 1 starts ahead of token 2 (2.0 vs 1.7). One penalty leaves it ahead
+/// (2.0 / 1.1 = 1.82); five compounded penalties would drop it below (0.91).
+#[test]
+fn repeat_penalty_counts_each_recent_token_once() {
+    use crate::sampler::Sampler;
+    let logits = vec![0.0f32, 2.0, 1.7];
+    let mut greedy = Sampler::new(0.0, 0, 1.0, 1.1, 1);
+    assert_eq!(greedy.sample(&mut logits.clone(), &[1, 1, 1, 1, 1]), 1);
+}
+
+/// Only the last 64 tokens are penalized. Token 2 (1.7) is penalized to 1.55
+/// when it is in the window, which loses to token 1 (1.6); outside the window it
+/// keeps 1.7 and wins.
+#[test]
+fn repeat_penalty_looks_back_64_tokens_only() {
+    use crate::sampler::Sampler;
+    let logits = vec![0.0f32, 1.6, 1.7];
+    let mut greedy = Sampler::new(0.0, 0, 1.0, 1.1, 1);
+    let mut outside = vec![2u32];
+    outside.extend_from_slice(&[0; 64]);
+    assert_eq!(greedy.sample(&mut logits.clone(), &outside), 2);
+    let mut inside = vec![2u32];
+    inside.extend_from_slice(&[0; 63]);
+    assert_eq!(greedy.sample(&mut logits.clone(), &inside), 1);
+}
+
+/// NaN logits are never chosen, whether the top-k list is full or not.
+#[test]
+fn nan_logits_are_never_sampled() {
+    use crate::sampler::Sampler;
+    let logits = vec![f32::NAN, 1.0, f32::NAN, 0.5];
+    let mut s = Sampler::new(0.8, 2, 1.0, 1.0, 9);
+    let mut s_all = Sampler::new(0.8, 0, 1.0, 1.0, 9);
+    for _ in 0..64 {
+        let t = s.sample(&mut logits.clone(), &[]);
+        assert!(t == 1 || t == 3, "sampled a NaN logit: {t}");
+        let u = s_all.sample(&mut logits.clone(), &[]);
+        assert!(u == 1 || u == 3, "sampled a NaN logit: {u}");
+    }
+    assert_eq!(Sampler::new(0.8, 2, 1.0, 1.0, 9).sample(&mut [f32::NAN; 4], &[]), 0);
+}
+
+/// Top-p keeps the smallest prefix that reaches its mass, so a token holding
+/// nearly all of it is the only one ever drawn.
+#[test]
+fn top_p_keeps_the_nucleus_only() {
+    use crate::sampler::Sampler;
+    let mut logits = vec![0.0f32; 32];
+    logits[5] = 12.0;
+    for seed in 1..=64u64 {
+        let mut s = Sampler::new(1.0, 0, 0.5, 1.0, seed);
+        assert_eq!(s.sample(&mut logits.clone(), &[]), 5);
+    }
+}
+
+/// Decode attention spreads heads over the pool once the context is long enough.
+/// Each head is independent, so 300 positions must give the same logits bit for bit
+/// on one thread and on four.
+#[test]
+fn parallel_decode_attention_is_bit_identical_to_serial() {
+    use crate::model::{Model, Runner};
+    let tiny = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/tiny-q4_0-quf12r.quf");
+    let run = |threads: usize| -> Vec<u32> {
+        let model = Model::load(tiny, threads).expect("tiny fixture loads");
+        let vocab = model.cfg.vocab;
+        let mut r = Runner::new(model, 320);
+        let n = 300;
+        for i in 0..n {
+            r.forward(((i * 7) % vocab) as u32, i + 1 == n);
+        }
+        r.s.logits.iter().map(|v| v.to_bits()).collect()
+    };
+    assert_eq!(run(1), run(4));
+}
+
 /// A QUF pair must reconstruct closer than its base stream alone, and the
 /// base-only path must produce exactly the base format's answer.
 #[test]
@@ -1154,4 +1230,5 @@ fn run_finds_its_model_without_a_positional_argument() {
     assert_eq!(positional(&argv(&["m.gguf", "-p", "q"]), &with_value), vec!["m.gguf"]);
     assert_eq!(positional(&argv(&["m.gguf", "extra"]), &with_value), vec!["m.gguf", "extra"]);
 }
+
 

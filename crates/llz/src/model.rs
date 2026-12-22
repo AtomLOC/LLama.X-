@@ -567,6 +567,13 @@ impl KvIquf {
 /// Prompt tokens per batched prefill pass.
 const BATCH: usize = 32;
 
+/// A decode step whose context reaches this many positions spreads its heads over
+/// the pool. Shorter contexts stay on the calling thread: a pool round costs about
+/// as much as the attention it would share out. Measured in `docs/BENCHMARKS.md`:
+/// the split costs 2-7% at 1-48 positions, is level at 64, and gains 9-11% at 128.
+/// `LLZ_ATTN_MIN_CTX` overrides it, for measurement.
+const DECODE_ATTN_MIN_CTX: usize = 128;
+
 pub struct Runner {
     pub model: Model,
     pub plan: crate::backend::Plan,
@@ -597,6 +604,8 @@ pub struct Runner {
     kv_head_major: bool,
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
+    /// Context length from which decode attention runs its heads on the pool.
+    decode_attn_min_ctx: usize,
     /// Per-phase timings, collected only when `LLZ_PROFILE=1`.
     prof: Option<PhaseProfile>,
 }
@@ -717,7 +726,8 @@ impl Runner {
             ff: vec![0.0; ff],
             logits: vec![0.0; vocab],
             q8: vec![0u8; n_embd.max(ff).max(n_head * head_dim) / 32 * 34 + 64],
-            scores: vec![0.0; n_ctx],
+            // One score region per head, so decode attention can run heads in parallel.
+            scores: vec![0.0; n_head * n_ctx],
             tok_emb: vec![0.0; n_embd],
         };
         // One cos/sin table for the whole context: the kernel only reads it.
@@ -755,6 +765,10 @@ impl Runner {
             kv_head_major: std::env::var("LLZ_KV_POSMAJOR").as_deref() != Ok("1"),
             rope_cos,
             rope_sin,
+            decode_attn_min_ctx: std::env::var("LLZ_ATTN_MIN_CTX")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DECODE_ATTN_MIN_CTX),
             prof: if std::env::var("LLZ_PROFILE").as_deref() == Ok("1") {
                 Some(PhaseProfile::default())
             } else {
@@ -1178,39 +1192,65 @@ impl Runner {
 
                 let (kv_head_major, n_ctx_hm, kv_stride_hm) = (self.kv_head_major, self.n_ctx, self.kv_stride);
                 let n_ctx_now = pos + 1;
-                for h in 0..n_head {
-                    let kvh = h * n_kv / n_head;
-                    if self.kv_iquf {
-                        cpu.attn_head_iquf(
-                            &s.q[h * hd..(h + 1) * hd],
-                            &self.kvq_k[slot].base,
-                            &self.kvq_v[slot].base,
-                            &self.kvq_k[slot].res,
-                            &self.kvq_v[slot].res,
-                            self.kvq_k[slot].res_at(),
-                            self.kvq_v[slot].res_at(),
-                            self.kv_stride / 32,
-                            &mut s.attn[h * hd..(h + 1) * hd],
-                            &mut s.scores,
-                            n_ctx_now,
+                let threads = cpu.threads();
+                if !self.kv_iquf && threads > 1 && n_ctx_now >= self.decode_attn_min_ctx {
+                    // The heads of one position are independent, so they are dealt
+                    // out over the pool. Same arithmetic per head, so same output.
+                    let job = HeadJob {
+                        cpu,
+                        q: &s.q[..],
+                        kc: &self.kv_k[slot][..],
+                        vc: &self.kv_v[slot][..],
+                        out: s.attn.as_mut_ptr(),
+                        scores: s.scores.as_mut_ptr(),
+                        sh: AttnShape {
+                            pos0: pos,
+                            n: 1,
+                            n_ctx: n_ctx_hm,
+                            kv_head_major,
+                            kv_stride: kv_stride_hm,
+                            n_head,
+                            n_kv,
                             hd,
-                            kvh,
                             scale,
-                        );
-                    } else {
-                        let (start, stride, head) = Self::kv_view(kv_head_major, n_ctx_hm, kv_stride_hm, kvh, hd);
-                        cpu.attn_head(
-                            &s.q[h * hd..(h + 1) * hd],
-                            &self.kv_k[slot][start..],
-                            &self.kv_v[slot][start..],
-                            &mut s.attn[h * hd..(h + 1) * hd],
-                            &mut s.scores,
-                            n_ctx_now,
-                            stride,
-                            hd,
-                            head,
-                            scale,
-                        );
+                        },
+                    };
+                    cpu.run_each(attn_heads_task, &job as *const HeadJob as usize, threads.min(n_head));
+                } else {
+                    for h in 0..n_head {
+                        let kvh = h * n_kv / n_head;
+                        if self.kv_iquf {
+                            cpu.attn_head_iquf(
+                                &s.q[h * hd..(h + 1) * hd],
+                                &self.kvq_k[slot].base,
+                                &self.kvq_v[slot].base,
+                                &self.kvq_k[slot].res,
+                                &self.kvq_v[slot].res,
+                                self.kvq_k[slot].res_at(),
+                                self.kvq_v[slot].res_at(),
+                                self.kv_stride / 32,
+                                &mut s.attn[h * hd..(h + 1) * hd],
+                                &mut s.scores,
+                                n_ctx_now,
+                                hd,
+                                kvh,
+                                scale,
+                            );
+                        } else {
+                            let (start, stride, head) = Self::kv_view(kv_head_major, n_ctx_hm, kv_stride_hm, kvh, hd);
+                            cpu.attn_head(
+                                &s.q[h * hd..(h + 1) * hd],
+                                &self.kv_k[slot][start..],
+                                &self.kv_v[slot][start..],
+                                &mut s.attn[h * hd..(h + 1) * hd],
+                                &mut s.scores,
+                                n_ctx_now,
+                                stride,
+                                hd,
+                                head,
+                                scale,
+                            );
+                        }
                     }
                 }
                 tick.mark(5); // attn
@@ -1542,6 +1582,48 @@ fn attn_batch(cpu: &crate::backend::cpu::Cpu, q: &[f32], kc: &[f32], vc: &[f32],
         attn_rows(&job, 0, 1);
     } else {
         cpu.run_each(attn_rows_task, &job as *const AttnJob as usize, threads);
+    }
+}
+
+/// One decode step's attention, with the heads of that position shared out over
+/// the pool. `sh` describes a single position (`n == 1`, `pos0` is that position).
+struct HeadJob<'a> {
+    cpu: &'a crate::backend::cpu::Cpu,
+    q: &'a [f32],
+    kc: &'a [f32],
+    vc: &'a [f32],
+    /// Output row, `n_head * head_dim` floats. Head `h` owns `[h*hd, (h+1)*hd)`.
+    out: *mut f32,
+    /// Score space, `n_head * n_ctx` floats. Head `h` owns `[h*n_ctx, (h+1)*n_ctx)`.
+    scores: *mut f32,
+    sh: AttnShape,
+}
+
+/// Heads `idx`, `idx + count`, ... of the position in `HeadJob`. Every head writes
+/// only its own output and score region, so no two tasks touch the same memory.
+unsafe fn attn_heads_task(arg: usize, idx: usize, count: usize) {
+    let job = &*(arg as *const HeadJob);
+    let sh = &job.sh;
+    let n_ctx_now = sh.pos0 + 1;
+    for h in (idx..sh.n_head).step_by(count) {
+        let kvh = h * sh.n_kv / sh.n_head;
+        let (start, stride, head) = Runner::kv_view(sh.kv_head_major, sh.n_ctx, sh.kv_stride, kvh, sh.hd);
+        // SAFETY: head `h` is dealt to exactly one task, and both regions lie inside
+        // the buffers `forward` sized for `n_head` heads.
+        let out = std::slice::from_raw_parts_mut(job.out.add(h * sh.hd), sh.hd);
+        let scores = std::slice::from_raw_parts_mut(job.scores.add(h * sh.n_ctx), sh.n_ctx);
+        job.cpu.attn_head(
+            &job.q[h * sh.hd..(h + 1) * sh.hd],
+            &job.kc[start..],
+            &job.vc[start..],
+            out,
+            scores,
+            n_ctx_now,
+            stride,
+            sh.hd,
+            head,
+            sh.scale,
+        );
     }
 }
 
