@@ -2,7 +2,7 @@
 //! it: kernels versus the scalar reference, the thread scaling, the iGPU
 //! against the CPU on identical weights, and end-to-end tokens/s.
 
-use crate::backend::cpu::{gemv_ref, quantize_q4_0, quf_encode, Cpu};
+use crate::backend::cpu::{gemv_ref, quantize_q4_0, quantize_q8_0, quf_encode, Cpu};
 use crate::backend::opencl::OpenCl;
 use crate::gguf::DType;
 use crate::kquant::fill_finite;
@@ -489,4 +489,46 @@ pub fn model_bench(
         ctx_tokens: prompt_len,
         profile,
     })
+}
+
+/// One decode-shaped projection, timed the way the model calls it: a prepared
+/// (already quantized) activation against one block-quantized matrix. Returns
+/// `(threads, best ms, GB/s)` per requested thread count. The matrix is much
+/// larger than the last-level cache by default, so every run streams from DRAM
+/// as a real decode step does.
+pub fn gemv_stream(quant: &str, rows: usize, cols: usize, vectors: usize, thread_counts: &[usize], reps: usize) -> Result<Vec<(usize, f64, f64)>, String> {
+    let mut seed = 0x51_7c_c1_b7_27_22_0a_95u64;
+    let wf: Vec<f32> = (0..rows * cols).map(|_| rng(&mut seed)).collect();
+    let x: Vec<f32> = (0..cols).map(|_| rng(&mut seed)).collect();
+    let (weight, block_bytes) = match quant {
+        "q8_0" => (Weight::Q8_0(quantize_q8_0(&wf).into()), 34usize),
+        "q4_0" => (Weight::Q4_0(quantize_q4_0(&wf).into()), 18usize),
+        other => return Err(format!("bench-gemv supports q8_0 and q4_0, not `{other}`")),
+    };
+    drop(wf);
+    let t = Tensor { name: "bench-gemv".into(), rows, cols, w: weight };
+    // `vectors == 1` times the single-token GEMV the decode path calls. Larger
+    // counts time the batched GEMM the prefill path calls, over `vectors`
+    // activation rows, and the GB/s then counts the weight bytes read once.
+    let vectors = vectors.max(1);
+    let bytes = (rows * (cols / 32) * block_bytes) as f64;
+    let row_bytes = cols / 32 * 34;
+    let mut xq = vec![0u8; vectors * row_bytes];
+    let xs: Vec<f32> = (0..vectors * cols).map(|i| if i < cols { x[i] } else { x[i % cols] * 0.5 }).collect();
+    let cpu_q = Cpu::new(1);
+    for (src, dst) in xs.chunks_exact(cols).zip(xq.chunks_exact_mut(row_bytes)) {
+        cpu_q.quantize_act(src, dst);
+    }
+    let mut y = vec![0.0f32; rows * vectors];
+    let mut out = Vec::new();
+    for &n in thread_counts {
+        let cpu = Cpu::new(n);
+        let ms = if vectors == 1 {
+            best_of(reps, || cpu.gemv_prepared(&t, &xq, &mut y[..rows])) * 1000.0
+        } else {
+            best_of(reps, || cpu.gemm_prepared(&[&t], &xq, vectors, &mut [&mut y[..]])) * 1000.0
+        };
+        out.push((cpu.threads(), ms, bytes / (ms / 1000.0) / 1e9));
+    }
+    Ok(out)
 }
