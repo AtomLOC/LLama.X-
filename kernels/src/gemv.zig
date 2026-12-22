@@ -218,9 +218,15 @@ pub fn gemvQ4_0(w: [*]const u8, xq: [*]const u8, y: [*]f32, n_out: usize, k: usi
 /// stack probe the Rust host's linker does not provide.
 threadlocal var batch_acc: [quant.RHS][4]@Vector(8, f32) = undefined;
 
+/// Widest row, in blocks, whose bias table fits `batch_bias`. Wider rows
+/// compute the bias inside each row tile instead.
+const BIAS_NB = 512;
+threadlocal var batch_bias: [quant.RHS][BIAS_NB]f32 = undefined;
+
 /// Q4_0 against `nrhs` activation vectors: each weight block is unpacked once.
 /// Same operation order per vector as `gemvQ4_0`, so the results are identical.
-noinline fn q4GemmRows(comptime R: usize, w: [*]const u8, rbytes: usize, xq: [*]const u8, xbytes: usize, nb: usize, nrhs: usize, y: [*]f32, stride: usize) void {
+/// `bias`, when given, is the flat table `fillBatchBias` built for these vectors.
+noinline fn q4GemmRows(comptime R: usize, w: [*]const u8, rbytes: usize, xq: [*]const u8, xbytes: usize, nb: usize, nrhs: usize, bias: ?[*]const f32, y: [*]f32, stride: usize) void {
     const acc = &batch_acc;
     var corr: [quant.RHS][R]f32 = undefined;
     for (0..nrhs) |v| {
@@ -240,11 +246,11 @@ noinline fn q4GemmRows(comptime R: usize, w: [*]const u8, rbytes: usize, xq: [*]
             const xp = xq + v * xbytes + b * quant.Q8_0_BYTES;
             const x = xVec(xp);
             const xd = f16At(xp);
-            const bias = q4BiasOne(xp);
+            const bv = if (bias) |bt| bt[v * BIAS_NB + b] else q4BiasOne(xp);
             inline for (0..R) |r| {
                 const sum = maddwd(maddubs(q[r], x), ones());
                 const scale = d[r] * xd;
-                corr[v][r] += scale * bias;
+                corr[v][r] += scale * bv;
                 acc[v][r] = @mulAdd(acc_t, @splat(scale), @floatFromInt(sum), acc[v][r]);
             }
         }
@@ -255,7 +261,7 @@ noinline fn q4GemmRows(comptime R: usize, w: [*]const u8, rbytes: usize, xq: [*]
 }
 
 /// Q8_0 against `nrhs` activation vectors; see `q4GemmRows`.
-noinline fn q8GemmRows(comptime R: usize, w: [*]const u8, rbytes: usize, xq: [*]const u8, xbytes: usize, nb: usize, nrhs: usize, y: [*]f32, stride: usize) void {
+noinline fn q8GemmRows(comptime R: usize, w: [*]const u8, rbytes: usize, xq: [*]const u8, xbytes: usize, nb: usize, nrhs: usize, _: ?[*]const f32, y: [*]f32, stride: usize) void {
     const acc = &batch_acc;
     for (0..nrhs) |v| acc[v][0..R].* = @splat(@splat(0));
     for (0..nb) |b| {
@@ -284,6 +290,16 @@ noinline fn q8GemmRows(comptime R: usize, w: [*]const u8, rbytes: usize, xq: [*]
     }
 }
 
+/// Fills `batch_bias[v][b]` with the bias of block `b` of activation vector `v`
+/// and returns the table flat, indexed `v * BIAS_NB + b`. The bias depends on
+/// the activations only, so one fill serves every row tile of the chunk.
+fn fillBatchBias(xq: [*]const u8, xbytes: usize, nb: usize, nrhs: usize) [*]const f32 {
+    for (0..nrhs) |v| {
+        for (0..nb) |b| batch_bias[v][b] = q4BiasOne(xq + v * xbytes + b * quant.Q8_0_BYTES);
+    }
+    return @ptrCast(&batch_bias);
+}
+
 /// y[v * stride + 0..n_out] = W * x_v for `n_rhs` Q8_0 activation vectors stored
 /// one after another, with W in Q4_0 (`q4`) or Q8_0.
 pub noinline fn gemmBlock(comptime q4: bool, w: [*]const u8, xq: [*]const u8, y: [*]f32, n_out: usize, k: usize, n_rhs: usize, stride: usize) void {
@@ -296,9 +312,10 @@ pub noinline fn gemmBlock(comptime q4: bool, w: [*]const u8, xq: [*]const u8, y:
         const nrhs = @min(quant.RHS, n_rhs - from);
         const x = xq + from * xbytes;
         const out = y + from * stride;
+        const bias: ?[*]const f32 = if (q4 and nb <= BIAS_NB) fillBatchBias(x, xbytes, nb, nrhs) else null;
         var row: usize = 0;
-        while (row + 4 <= n_out) : (row += 4) rows(4, w + row * rbytes, rbytes, x, xbytes, nb, nrhs, out + row, stride);
-        while (row < n_out) : (row += 1) rows(1, w + row * rbytes, rbytes, x, xbytes, nb, nrhs, out + row, stride);
+        while (row + 4 <= n_out) : (row += 4) rows(4, w + row * rbytes, rbytes, x, xbytes, nb, nrhs, bias, out + row, stride);
+        while (row < n_out) : (row += 1) rows(1, w + row * rbytes, rbytes, x, xbytes, nb, nrhs, bias, out + row, stride);
     }
 }
 
