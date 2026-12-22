@@ -36,6 +36,45 @@ while the OpenCL kernel runs can halve its measured throughput (37-43 GFLOPS idl
 against 8.6 under load). Re-run `bench-kernels` on a quiet desktop before quoting a
 figure.
 
+## Every weight format
+
+One GEMV at 4096x4096 (9 MiB of Q4_0, cache resident) on one thread, from
+`llz bench-kernels --device cpu`. Each ratio is Q4_0's time divided by that
+format's time in the same run, so larger is faster. The "before" column comes from
+a run before the Zig integer kernel existed, when those formats ran as scalar Rust.
+`—` means the format was not measured in that run.
+
+| format | path | before (Q4_0 0.665 ms) | now (Q4_0 1.163 ms) |
+|---|---|---|---|
+| Q4_0 | Zig | 1.00x | 1.00x |
+| Q4_1 | Zig | — | 0.89x |
+| Q5_0 | Zig | — | 0.94x |
+| Q5_1 | Zig | — | 1.04x |
+| Q4_K | Zig | — | 1.57x |
+| BF16 | Zig | — | 0.49x |
+| Q8_K | Zig integer | 0.18x | 1.22x |
+| IQ4_NL | Zig integer | 0.04x | 0.87x |
+| IQ4_XS | Zig integer | 0.06x | 0.93x |
+| MXFP4 | Zig integer | 0.06x | 0.91x |
+| TQ1_0 | Zig integer | 0.06x | 0.55x |
+| TQ2_0 | Zig integer | 0.09x | 1.04x |
+| IQ1_S | Rust scalar | — | 0.11x |
+| IQ2_XXS | Rust scalar | — | 0.02x |
+
+This machine is noisy at this scale. Across four runs the Q4_0 baseline measured
+0.665, 1.423, 1.366 and 1.163 ms, and one format's ratio moved 2.4x between two
+runs (Q5_0: 0.97x, then 0.40x). In the latest run the Zig rows span 0.49x to 1.57x
+of Q4_0, so differences between them are not meaningful. The move on the integer
+formats, 7x to 20x against the same Q4_0, is far larger than that spread.
+
+- BF16 stores 32 MiB at this size against 9 MiB for Q4_0, so its ratio mostly
+  measures memory traffic.
+- The six-thread ratios are lower than one-thread ones for BF16 (0.28x) and the Q5
+  formats (0.47x to 0.49x). The cause is not yet isolated. This file treats the
+  one-thread row as the stable one.
+- IQ1_S and IQ2_XXS still run in scalar Rust: about 11 ms and 71 ms for this GEMV
+  on one thread. They are the largest gap left.
+
 ## End to end
 
 Real GGUFs, decode with a short prompt:

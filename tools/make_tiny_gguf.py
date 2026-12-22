@@ -6,16 +6,18 @@ pipeline: GGUF metadata, a SentencePiece-style vocabulary, quantized tensors
 (Q4_0 and Q8_0) and the transformer graph. The weights are random, so the text
 is gibberish - correctness is checked by comparing runs, not by fluency.
 
-The K-quants and IQ quants need dimensions that are multiples of 256 (IQ4_NL
-needs 32), so `--wide` widens the model to 256 embedding and 512 FFN. Their
-blocks are random but valid (finite scales), which makes every code, scale and
-grid index reachable. `--ref-f32` writes an f32 twin of the same weights, decoded
-by gguf-py; gguf-py only decodes Q2_K to Q6_K, so the twin is limited to those.
+The 256-value formats (K-quants, IQ quants except IQ4_NL, TQ1_0, TQ2_0) need
+dimensions that are multiples of 256, and the 32-value ones (IQ4_NL, Q4_1, Q5_0,
+Q5_1, MXFP4) need 32. `--wide` widens the model to 256 embedding and 512 FFN so
+every type fits. Their blocks are random but valid (finite scales), which makes
+every code, scale and grid index reachable. `--ref-f32` writes an f32 twin of the
+same weights, decoded by gguf-py; gguf-py only decodes Q2_K to Q6_K, so the twin
+is limited to those.
 
-usage: python tools/make_tiny_gguf.py <out.gguf> [--quant q4_0|q8_0|f32|<type>]
+usage: python tools/make_tiny_gguf.py <out.gguf> [--quant q4_0|q8_0|f32|bf16|<type>]
                                        [--wide] [--ref-f32 twin.gguf]
-  <type> is any of: q2_k q3_k q4_k q5_k q6_k q8_k iq2_xxs iq2_xs iq2_s iq3_xxs
-                    iq3_s iq1_s iq1_m iq4_nl iq4_xs
+  <type> is any of: q4_1 q5_0 q5_1 mxfp4 tq1_0 tq2_0 q2_k q3_k q4_k q5_k q6_k
+                    q8_k iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq1_s iq1_m iq4_nl iq4_xs
 """
 import argparse
 import math
@@ -56,6 +58,12 @@ def quantize_q4_0(values):
 # Random-block quants: GGML type id, values per block, bytes per block, and the
 # byte offsets of the f16 scales that must stay finite (the rest is any bit pattern).
 K_QUANTS = {
+    "q4_1": (3, 32, 20, (0, 2)),
+    "q5_0": (6, 32, 22, (0,)),
+    "q5_1": (7, 32, 24, (0, 2)),
+    "mxfp4": (39, 32, 17, ()),  # E8M0 exponent at byte 0, set below
+    "tq1_0": (34, 256, 54, (52,)),
+    "tq2_0": (35, 256, 66, (64,)),
     "q2_k": (10, 256, 84, (80, 82)),
     "q3_k": (11, 256, 110, (108,)),
     "q4_k": (12, 256, 144, (0, 2)),
@@ -89,6 +97,10 @@ def random_k_blocks(rnd, n_values, dtype):
             blk[0:4] = struct.pack("<f", rnd.uniform(0.001, 0.01))
         if dtype == "iq1_m":
             blk[55] &= 0xBF  # bit 14 of the last scale word is the f16 exponent's top bit
+        if dtype == "mxfp4":
+            # E8M0 exponent: 255 is NaN, and large exponents overflow the gemv,
+            # so draw exponents that keep every value finite and modest.
+            blk[0] = rnd.randint(120, 134)
         out += blk
     return bytes(out)
 
@@ -116,11 +128,20 @@ def quantize_q8_0(values):
     return bytes(out)
 
 
+def quantize_bf16(values):
+    """Top 16 bits of each f32, rounded to nearest, ties to even."""
+    out = bytearray()
+    for v in values:
+        bits = struct.unpack("<I", struct.pack("<f", v))[0]
+        out += struct.pack("<H", (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16)
+    return bytes(out)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
     ap.add_argument(
-        "--quant", default="q4_0", choices=["q4_0", "q8_0", "f32", *K_QUANTS]
+        "--quant", default="q4_0", choices=["q4_0", "q8_0", "f32", "bf16", *K_QUANTS]
     )
     ap.add_argument(
         "--wide",
@@ -152,7 +173,7 @@ def main():
         n_embd, n_ff = 256, 512
     head_dim = n_embd // n_head
     dtype = args.quant
-    type_id = {"f32": 0, "q4_0": 2, "q8_0": 8, **{k: v[0] for k, v in K_QUANTS.items()}}[dtype]
+    type_id = {"f32": 0, "q4_0": 2, "q8_0": 8, "bf16": 30, **{k: v[0] for k, v in K_QUANTS.items()}}[dtype]
     if dtype in K_QUANTS and n_embd % K_QUANTS[dtype][1]:
         sys.exit(f"{dtype} needs --wide: every weight's column count must be a multiple of {K_QUANTS[dtype][1]}")
 
@@ -296,6 +317,8 @@ def main():
             return 2, quantize_q4_0(vals)
         if dtype == "q8_0":
             return 8, quantize_q8_0(vals)
+        if dtype == "bf16":
+            return 30, quantize_bf16(vals)
         return 0, struct.pack(f"<{len(vals)}f", *vals)
 
     encoded = [encode(*t) for t in tensors]

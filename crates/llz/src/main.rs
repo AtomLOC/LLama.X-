@@ -2,6 +2,7 @@
 
 mod backend;
 mod bench;
+mod blocks;
 mod gguf;
 mod iq;
 mod iq_tables;
@@ -1503,5 +1504,14 @@ fn cmd_bench_kernels(args: &[String]) -> i32 {
         }
         println!();
     }
+
+    let (rows, cols) = (4096usize, 4096usize);
+    println!("Every weight format, GEMV {rows}x{cols}. zig = SIMD kernel, rust = scalar decode.");
+    println!("vs q4_0: each format's rate relative to Q4_0 at the same thread count.\n");
+    println!("{:<38} {:>9} {:>10} {:>10}", "format", "ms", "GFLOPS", "vs q4_0");
+    for r in &bench::formats_sized(threads, rows, cols) {
+        println!("{:<38} {:>9.3} {:>10.2} {:>9.2}x", r.label, r.ms, r.gflops, r.speedup);
+    }
+    println!();
     0
 }

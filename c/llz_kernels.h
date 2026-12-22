@@ -75,6 +75,18 @@ void llz_gemv_quf(const uint8_t *base, const uint8_t *res, const uint8_t *xq8, f
                   size_t n_out, size_t k, uint32_t scheme);
 void llz_gemv_f32(const float *w, const float *x, float *y, size_t n_out, size_t k);
 void llz_gemv_f16(const uint8_t *w, const float *x, float *y, size_t n_out, size_t k);
+/* bfloat16 weights (the top half of an f32) against f32 activations. */
+void llz_gemv_bf16(const uint8_t *w, const float *x, float *y, size_t n_out, size_t k);
+/* The legacy 32-value blocks: qtype is the GGML type id, 3 (Q4_1), 6 (Q5_0) or
+ * 7 (Q5_1); any other id writes nothing. Activations are Q8_0 blocks. */
+void llz_gemv_legacy(const uint8_t *w, const uint8_t *xq8, float *y, size_t n_out, size_t k,
+                     uint32_t qtype);
+
+/* Integer-valued blocks: Q8_K (15), IQ4_NL (20), IQ4_XS (23), TQ1_0 (34), TQ2_0
+ * (35) and MXFP4 (39). qtype is the GGML type id; any other id writes nothing.
+ * Activations are Q8_0 blocks. */
+void llz_gemv_intq(const uint8_t *w, const uint8_t *xq8, float *y, size_t n_out, size_t k,
+                   uint32_t qtype);
 
 /* Paired and quad GEMV: two or four activation rows against one weight
  * stream, for prefill. Bit-identical per token to the corresponding

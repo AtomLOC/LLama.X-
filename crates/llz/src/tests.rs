@@ -381,6 +381,33 @@ fn quf_container_parses_and_rejects_out_of_range_streams() {
 }
 
 #[test]
+fn bf16_gemv_matches_the_dequantized_reference() {
+    use crate::backend::cpu::{gemv_ref, Cpu};
+    use crate::tensor::{Tensor, Weight};
+
+    // Enough rows to split across the pool. 52 columns is six full 8-lane vectors
+    // and a 4-lane tail, so the kernel's scalar remainder runs as well.
+    let (rows, cols) = (300usize, 52usize);
+    let mut raw = Vec::with_capacity(rows * cols * 2);
+    for i in 0..rows * cols {
+        let v = ((i as f32) * 0.173).sin() * 0.5;
+        raw.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+    }
+    let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.37).cos()).collect();
+    let t = Tensor { name: "t".into(), rows, cols, w: Weight::Bf16(raw) };
+
+    // Float weights need no quantized scratch, so an empty slice is correct here.
+    let cpu = Cpu::new(4);
+    let mut got = vec![0f32; rows];
+    cpu.gemv(&t, &x, &mut got, &mut []);
+    let mut want = vec![0f32; rows];
+    gemv_ref(&t, &x, &mut want);
+    for (r, (g, e)) in got.iter().zip(&want).enumerate() {
+        assert!((g - e).abs() <= 1e-4 * e.abs().max(1.0), "bf16 row {r}: {g} vs {e}");
+    }
+}
+
+#[test]
 fn quantized_gemv_matches_dequantized_reference() {
     use crate::backend::cpu::{quantize_q4_0, Cpu};
     use crate::tensor::{Tensor, Weight};
@@ -782,7 +809,7 @@ fn batched_prefill_matches_one_token_at_a_time() {
     let ts = [
         mk(7, Weight::Q4_0(quantize_q4_0(&q4))),
         mk(3, Weight::Q8_0(quantize_q8_0(&q8))),
-        mk(5, Weight::K(DType::Q4K, k)),
+        mk(5, Weight::Block(DType::Q4K, k)),
     ];
 
     for threads in [1usize, 4] {

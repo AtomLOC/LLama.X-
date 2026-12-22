@@ -56,6 +56,12 @@ pub enum DType {
     IQ4XS,
     IQ1M,
     Bf16,
+    /// Microscaling FP4: 32 values, one E8M0 scale byte, 4-bit E2M1 codes.
+    Mxfp4,
+    /// Ternary blocks of 256 values, five digits per byte in base 3.
+    Tq1_0,
+    /// Ternary blocks of 256 values, two bits per value.
+    Tq2_0,
     Other(u32),
 }
 
@@ -88,6 +94,9 @@ impl DType {
             23 => DType::IQ4XS,
             29 => DType::IQ1M,
             30 => DType::Bf16,
+            34 => DType::Tq1_0,
+            35 => DType::Tq2_0,
+            39 => DType::Mxfp4,
             other => DType::Other(other),
         }
     }
@@ -120,6 +129,9 @@ impl DType {
             DType::IQ4XS => "iq4_xs",
             DType::IQ1M => "iq1_m",
             DType::Bf16 => "bf16",
+            DType::Mxfp4 => "mxfp4",
+            DType::Tq1_0 => "tq1_0",
+            DType::Tq2_0 => "tq2_0",
             DType::Other(_) => "unknown",
         }
     }
@@ -148,6 +160,9 @@ impl DType {
             DType::IQ3XXS => n / 256 * 98,
             DType::IQ1S => n / 256 * 50,
             DType::IQ4NL => n / 32 * 18,
+            DType::Mxfp4 => n / 32 * 17,
+            DType::Tq1_0 => n / 256 * 54,
+            DType::Tq2_0 => n / 256 * 66,
             DType::IQ3S => n / 256 * 110,
             DType::IQ2S => n / 256 * 82,
             DType::IQ4XS => n / 256 * 136,
@@ -157,13 +172,20 @@ impl DType {
     }
 
     pub fn supported(&self) -> bool {
-        matches!(self, DType::F32 | DType::F16 | DType::Q4_0 | DType::Q8_0 | DType::Q2_0 | DType::Q3_0)
+        matches!(
+            self,
+            DType::F32 | DType::F16 | DType::Bf16 | DType::Q4_0 | DType::Q8_0 | DType::Q2_0 | DType::Q3_0
+        ) || self.is_legacy()
             || self.is_k()
             || self.decoded_in_rust()
     }
 
-    /// llama.cpp's 256-value super-block formats that the Zig kernels run in
-    /// place. Q8_K is decoded in Rust instead (see `decoded_in_rust`).
+    /// The original 32-value formats Q4_1, Q5_0 and Q5_1 (their GEMV is `legacy.zig`).
+    pub fn is_legacy(&self) -> bool {
+        matches!(self, DType::Q4_1 | DType::Q5_0 | DType::Q5_1)
+    }
+
+    /// llama.cpp's 256-value K-quant formats, which the Zig K-quant kernel runs in place.
     pub fn is_k(&self) -> bool {
         matches!(self, DType::Q2K | DType::Q3K | DType::Q4K | DType::Q5K | DType::Q6K)
     }
@@ -184,17 +206,28 @@ impl DType {
         )
     }
 
-    /// Formats `kquant` decodes and multiplies in Rust: the IQ quants, plus Q8_K
-    /// (it is the reference's activation scratch type, not a stored weight).
+    /// Formats the Rust decoders read: the IQ quants, MXFP4, the ternary TQ formats
+    /// and Q8_K. Their GEMV runs in Rust for the IQ1, IQ2 and IQ3 families and in
+    /// Zig for `is_intq`, where these decoders are the reference the kernel is tested against.
     pub fn decoded_in_rust(&self) -> bool {
-        self.is_iq() || *self == DType::Q8K
+        self.is_iq() || matches!(self, DType::Q8K | DType::Mxfp4 | DType::Tq1_0 | DType::Tq2_0)
+    }
+
+    /// Formats whose GEMV runs in the Zig integer kernel (`intq.zig`): each 32-value
+    /// sub-block is small integers times one scale.
+    pub fn is_intq(&self) -> bool {
+        matches!(
+            self,
+            DType::Q8K | DType::IQ4NL | DType::IQ4XS | DType::Mxfp4 | DType::Tq1_0 | DType::Tq2_0
+        )
     }
 
     /// Values per block for the block formats, which require a column count
     /// that is a multiple of it. 1 for the dense types.
     pub fn block_values(&self) -> usize {
         match self {
-            DType::Q4_0 | DType::Q8_0 | DType::Q2_0 | DType::Q3_0 | DType::IQ4NL => 32,
+            DType::Q4_0 | DType::Q4_1 | DType::Q5_0 | DType::Q5_1 | DType::Q8_0 | DType::Q2_0 | DType::Q3_0 => 32,
+            DType::Mxfp4 | DType::IQ4NL => 32,
             _ if self.is_k() || self.decoded_in_rust() => 256,
             _ => 1,
         }
@@ -227,6 +260,9 @@ impl DType {
             DType::IQ4XS => 23,
             DType::IQ1M => 29,
             DType::Bf16 => 30,
+            DType::Tq1_0 => 34,
+            DType::Tq2_0 => 35,
+            DType::Mxfp4 => 39,
             DType::Q2_0 => 40,
             DType::Q3_0 => 41,
             DType::Other(v) => *v,
