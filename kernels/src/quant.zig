@@ -63,25 +63,68 @@ pub fn dequantizeQ8_0(p: [*]const u8, out: [*]f32, n: usize) void {
 }
 
 /// Quantize a row of f32 into Q8_0 blocks. `n` must be a multiple of 32.
+///
+/// Eight lanes at a time. The scalar form ran a serial max chain and a
+/// per-element round and clamp: about 2 us for a 576-wide activation, all on the
+/// calling thread while the pool's workers sat idle, and it runs before every
+/// matrix group in every layer. The lanes perform the same IEEE operations on
+/// the same values, so the bytes are identical (see the test at the end).
 pub fn quantizeQ8_0(x: [*]const f32, out: [*]u8, n: usize) void {
+    const V = @Vector(8, f32);
     const nb = n / BLOCK;
     var b: usize = 0;
     while (b < nb) : (b += 1) {
         const src = x + b * BLOCK;
-        var amax: f32 = 0.0;
-        for (0..BLOCK) |i| amax = @max(amax, @abs(src[i]));
+        const lanes = [4]V{ src[0..8].*, src[8..16].*, src[16..24].*, src[24..32].* };
+        var m: V = @splat(0.0);
+        inline for (lanes) |v| m = @max(m, @abs(v));
+        const amax: f32 = @reduce(.Max, m);
         const d: f16 = @floatCast(amax / 127.0);
-        const df: f32 = @floatCast(d);
         const iscale: f32 = if (amax == 0.0) 0.0 else 127.0 / amax;
+        const s: V = @splat(iscale);
+        const lo: V = @splat(-127.0);
+        const hi: V = @splat(127.0);
         var blk: BlockQ8_0 = undefined;
         blk.d = d;
-        for (0..BLOCK) |i| {
-            _ = df;
-            const v = std.math.round(src[i] * iscale);
-            blk.qs[i] = @intFromFloat(std.math.clamp(v, -127.0, 127.0));
+        inline for (lanes, 0..) |v, k| {
+            const r = @min(@max(@round(v * s), lo), hi);
+            const q: @Vector(8, i8) = @truncate(@as(@Vector(8, i32), @intFromFloat(r)));
+            blk.qs[k * 8 ..][0..8].* = q;
         }
         @memcpy(out[b * Q8_0_BYTES ..][0..Q8_0_BYTES], std.mem.asBytes(&blk));
     }
+}
+
+test "vector q8_0 quantizer matches the scalar reference byte for byte" {
+    // The scalar loop this replaced, kept here as the oracle.
+    const scalar = struct {
+        fn run(x: []const f32, out: []u8) void {
+            for (0..x.len / BLOCK) |b| {
+                const src = x[b * BLOCK ..][0..BLOCK];
+                var amax: f32 = 0.0;
+                for (src) |v| amax = @max(amax, @abs(v));
+                const d: f16 = @floatCast(amax / 127.0);
+                const iscale: f32 = if (amax == 0.0) 0.0 else 127.0 / amax;
+                var blk: BlockQ8_0 = undefined;
+                blk.d = d;
+                for (src, 0..) |v, i| {
+                    const r = std.math.round(v * iscale);
+                    blk.qs[i] = @intFromFloat(std.math.clamp(r, -127.0, 127.0));
+                }
+                @memcpy(out[b * Q8_0_BYTES ..][0..Q8_0_BYTES], std.mem.asBytes(&blk));
+            }
+        }
+    };
+    var rng = std.Random.DefaultPrng.init(23);
+    var x: [96 * BLOCK]f32 = undefined;
+    for (&x) |*v| v.* = (rng.random().float(f32) * 2.0 - 1.0) * 40.0;
+    @memset(x[BLOCK .. 2 * BLOCK], 0.0); // an all-zero block: scale 0, every quant 0
+    x[2 * BLOCK + 5] = 3000.0; // one spike, so the clamp to 127 is exercised too
+    var got: [96 * Q8_0_BYTES]u8 = undefined;
+    var want: [96 * Q8_0_BYTES]u8 = undefined;
+    quantizeQ8_0(&x, &got, x.len);
+    scalar.run(&x, &want);
+    try std.testing.expectEqualSlices(u8, want[0..], got[0..]);
 }
 
 /// Quantize a row to Q4_0 (used to round-trip test and to store activations on

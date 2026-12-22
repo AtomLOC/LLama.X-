@@ -300,6 +300,8 @@ pub struct Task {
     pub x4: usize,
     pub y3: usize,
     pub y4: usize,
+    /// Q8_0 output of the fused gate/up task (kinds 16/17); zero on every other task.
+    pub q8: usize,
 }
 
 impl Task {
@@ -385,6 +387,15 @@ impl Task {
                 self.rows,
                 self.k,
             ),
+            FUSED_GATE_UP_Q4_0 | FUSED_GATE_UP_Q8_0 => {
+                // Gate and up over one row range, SiLU on those rows, then their
+                // Q8_0 form: the whole FFN front half on one worker, no second round.
+                let gate_up = if self.kind == FUSED_GATE_UP_Q4_0 { ffi::llz_gemv_q4_0 } else { ffi::llz_gemv_q8_0 };
+                gate_up(self.w as *const u8, self.x as *const u8, self.y as *mut f32, self.rows, self.k);
+                gate_up(self.w2 as *const u8, self.x as *const u8, self.y2 as *mut f32, self.rows, self.k);
+                ffi::llz_silu_mul(self.y as *mut f32, self.y2 as *const f32, self.y3 as *mut f32, self.rows);
+                ffi::llz_quantize_q8_0(self.y3 as *const f32, self.q8 as *mut u8, self.rows);
+            }
             _ => ffi::llz_gemv_quf(
                 self.w as *const u8,
                 self.w2 as *const u8,
@@ -401,6 +412,10 @@ impl Task {
 const MAX_TASKS: usize = 128;
 /// Task kind for `Cpu::run_each` callbacks. Outside the GEMV kind ids.
 const CALLBACK: u8 = 255;
+/// Fused SwiGLU front half over a Q4_0 (16) or Q8_0 (17) gate/up pair. Kinds 14
+/// and 15 are the legacy and integer GEMVs, so these take the next free ids.
+const FUSED_GATE_UP_Q4_0: u8 = 16;
+const FUSED_GATE_UP_Q8_0: u8 = 17;
 /// Tasks per thread. Fine chunks matter on a hybrid CPU: the low-power cores
 /// are several times slower than the P-cores, and with coarse chunks a single
 /// straggler decides when the whole round finishes.
@@ -423,11 +438,25 @@ fn spin_budget_from_env() -> u32 {
     std::env::var("LLZ_SPIN").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_SPIN)
 }
 
+/// One atomic per cache line. Idle workers poll `gen` in a tight loop while the
+/// caller and the workers write `next` (the steal counter) and `done` (the
+/// completion count). Packed into one line, every poll took the line away from
+/// the writers and every steal and completion paid a transfer it did not need.
+#[repr(align(64))]
+struct Line(AtomicUsize);
+
+impl std::ops::Deref for Line {
+    type Target = AtomicUsize;
+    fn deref(&self) -> &AtomicUsize {
+        &self.0
+    }
+}
+
 struct Inner {
     n: usize,
-    gen: AtomicUsize,
-    done: AtomicUsize,
-    next: AtomicUsize,
+    gen: Line,
+    done: Line,
+    next: Line,
     tasks: AtomicPtr<Task>,
     len: AtomicUsize,
     stop: AtomicBool,
@@ -456,9 +485,9 @@ impl Pool {
     pub fn new(n: usize) -> Pool {
         let inner = Arc::new(Inner {
             n,
-            gen: AtomicUsize::new(0),
-            done: AtomicUsize::new(0),
-            next: AtomicUsize::new(0),
+            gen: Line(AtomicUsize::new(0)),
+            done: Line(AtomicUsize::new(0)),
+            next: Line(AtomicUsize::new(0)),
             tasks: AtomicPtr::new(std::ptr::null_mut()),
             len: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
@@ -758,7 +787,7 @@ impl Cpu {
     /// spawning threads per call.
     pub fn run_each(&self, f: unsafe fn(usize, usize, usize), arg: usize, count: usize) {
         let tasks: Vec<Task> = (0..count)
-            .map(|i| Task { kind: CALLBACK, w: f as usize, w2: 0, x: arg, y: 0, rows: i, k: count, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 })
+            .map(|i| Task { kind: CALLBACK, w: f as usize, w2: 0, x: arg, y: 0, rows: i, k: count, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0, q8: 0 })
             .collect();
         self.pool.run_tasks(&tasks);
     }
@@ -849,7 +878,7 @@ impl Cpu {
         let want = if work < self.par_threshold { 1 } else { self.threads };
         let budget = (want * self.chunks_per_thread).clamp(1, MAX_TASKS);
         let mut tasks =
-            [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 };
+            [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0, q8: 0 };
                 MAX_TASKS];
         let mut count = 0usize;
         for (i, (w, y)) in ws.iter().zip(ys.iter_mut()).enumerate() {
@@ -877,12 +906,102 @@ impl Cpu {
                     aux: kind.aux(),
                     x2: 0,
                     y2: 0,
-                    x3: 0, x4: 0, y3: 0, y4: 0,
+                    x3: 0, x4: 0, y3: 0, y4: 0, q8: 0,
                 };
                 count += 1;
             }
         }
         self.dispatch_tasks(&tasks[..count]);
+    }
+
+    /// The fused FFN front half: `ff = silu(gate(xq)) * up(xq)`, with `ffq` the
+    /// Q8_0 form of `ff` for the down projection. One pool round.
+    ///
+    /// Work is split by output rows. A chunk computes gate and up over the same
+    /// rows, applies SiLU there and quantizes them, so nothing runs serially on
+    /// the caller between the two stages. Chunk boundaries fall on multiples of
+    /// 32: SiLU's vector lanes and the quantizer's blocks then line up with the
+    /// whole-vector calls, and the output is byte-identical to the unfused path.
+    ///
+    /// Callers check `gate_up_fusable` first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_gate_up_silu(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        xq: &[u8],
+        gate_out: &mut [f32],
+        up_out: &mut [f32],
+        ff: &mut [f32],
+        ffq: &mut [u8],
+    ) {
+        let kind = Self::fused_gate_up_kind(gate, up).expect("gemv_gate_up_silu: check gate_up_fusable first");
+        let (rows, k) = (gate.rows, gate.cols);
+        assert!(xq.len() >= k / 32 * 34, "gemv_gate_up_silu: activation too short");
+        assert!(gate_out.len() >= rows && up_out.len() >= rows && ff.len() >= rows, "gemv_gate_up_silu: output rows");
+        assert!(ffq.len() >= rows / 32 * 34, "gemv_gate_up_silu: q8 output too short");
+        let gw = gate.w.raw().expect("raw blocks");
+        let uw = up.w.raw().expect("raw blocks");
+        let block = if kind == FUSED_GATE_UP_Q4_0 { KKind::Q4_0 } else { KKind::Q8_0 };
+        let rb = block.block_bytes(k);
+        let blocks = rows / 32;
+        let work = 2 * rows * k;
+        let want = if work < self.par_threshold { 1 } else { self.threads };
+        let chunks = (want * self.chunks_per_thread).clamp(1, MAX_TASKS).min(blocks).max(1);
+        let mut tasks =
+            [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0, q8: 0 };
+                MAX_TASKS];
+        let mut count = 0usize;
+        for c in 0..chunks {
+            let (b0, b1) = (blocks * c / chunks, blocks * (c + 1) / chunks);
+            if b1 <= b0 {
+                continue;
+            }
+            let row0 = b0 * 32;
+            tasks[count] = Task {
+                kind,
+                w: (gw.as_ptr() as usize) + row0 * rb,
+                w2: (uw.as_ptr() as usize) + row0 * rb,
+                x: xq.as_ptr() as usize,
+                y: (gate_out.as_mut_ptr() as usize) + row0 * 4,
+                rows: (b1 - b0) * 32,
+                k,
+                aux: 0,
+                x2: 0,
+                y2: (up_out.as_mut_ptr() as usize) + row0 * 4,
+                x3: 0,
+                x4: 0,
+                y3: (ff.as_mut_ptr() as usize) + row0 * 4,
+                y4: 0,
+                q8: (ffq.as_mut_ptr() as usize) + b0 * 34,
+            };
+            count += 1;
+        }
+        self.dispatch_tasks(&tasks[..count]);
+    }
+
+    /// Task kind for a SwiGLU gate/up pair: 16 for two Q4_0 matrices, 17 for two
+    /// Q8_0, `None` for anything else, including shapes the chunking cannot split.
+    fn fused_gate_up_kind(gate: &Tensor, up: &Tensor) -> Option<u8> {
+        if gate.rows != up.rows || gate.cols != up.cols || gate.rows % 32 != 0 || gate.cols % 32 != 0 {
+            return None;
+        }
+        match (&gate.w, &up.w) {
+            (Weight::Q4_0(_), Weight::Q4_0(_)) => Some(FUSED_GATE_UP_Q4_0),
+            (Weight::Q8_0(_), Weight::Q8_0(_)) => Some(FUSED_GATE_UP_Q8_0),
+            _ => None,
+        }
+    }
+
+    /// Whether `gemv_gate_up_silu` can serve this gate/up pair.
+    pub fn gate_up_fusable(&self, gate: &Tensor, up: &Tensor) -> bool {
+        Self::fused_gate_up_kind(gate, up).is_some()
+    }
+
+    /// Block-quantized tensors that `gemv_prepared` serves with a Q8_0 activation.
+    /// QUF is excluded because its activation path differs.
+    pub fn is_block_quantized(&self, w: &Tensor) -> bool {
+        matches!(w.w, Weight::Q4_0(_) | Weight::Q8_0(_) | Weight::Q2_0(_) | Weight::Q3_0(_) | Weight::Block(..))
     }
 
     /// Several matrices against `n` already-quantized activations, published as
@@ -928,7 +1047,7 @@ impl Cpu {
         let want = if work < self.par_threshold { 1 } else { self.threads };
         let budget = (want * self.chunks_per_thread).clamp(1, MAX_TASKS);
         let mut tasks =
-            [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 };
+            [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0, q8: 0 };
                 MAX_TASKS];
         let mut count = 0usize;
         for (i, (w, y)) in ws.iter().zip(ys.iter_mut()).enumerate() {
@@ -955,7 +1074,7 @@ impl Cpu {
                     aux: id,
                     x2: n,
                     y2: w.rows,
-                    x3: 0, x4: 0, y3: 0, y4: 0,
+                    x3: 0, x4: 0, y3: 0, y4: 0, q8: 0,
                 };
                 count += 1;
             }
@@ -1066,11 +1185,11 @@ impl Cpu {
         let want = if work < self.par_threshold { 1 } else { self.threads };
         let chunks = (want * self.chunks_per_thread).min(n_out).clamp(1, MAX_TASKS);
         if chunks == 1 {
-            let t = Task { kind: pair_kind, w, w2: 0, x: xa, y: ya, rows: n_out, k, aux: 0, x2: xb, y2: yb, x3: 0, x4: 0, y3: 0, y4: 0 };
+            let t = Task { kind: pair_kind, w, w2: 0, x: xa, y: ya, rows: n_out, k, aux: 0, x2: xb, y2: yb, x3: 0, x4: 0, y3: 0, y4: 0, q8: 0 };
             unsafe { t.run() };
             return;
         }
-        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 }; MAX_TASKS];
+        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0, q8: 0 }; MAX_TASKS];
         let mut count = 0usize;
         for i in 0..chunks {
             let row0 = n_out * i / chunks;
@@ -1089,7 +1208,7 @@ impl Cpu {
                 aux: 0,
                 x2: xb,
                 y2: (yb as *mut f32).wrapping_add(row0) as usize,
-                x3: 0, x4: 0, y3: 0, y4: 0,
+                x3: 0, x4: 0, y3: 0, y4: 0, q8: 0,
             };
             count += 1;
         }
@@ -1172,11 +1291,12 @@ impl Cpu {
                 x2: xs[1], y2: ys[1],
                 x3: xs[2], x4: xs[3],
                 y3: ys[2], y4: ys[3],
+                q8: 0,
             };
             unsafe { t.run() };
             return;
         }
-        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 }; MAX_TASKS];
+        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0, q8: 0 }; MAX_TASKS];
         let mut count = 0usize;
         for i in 0..chunks {
             let row0 = n_out * i / chunks;
@@ -1198,6 +1318,7 @@ impl Cpu {
                 x3: xs[2], x4: xs[3],
                 y3: (ys[2] as *mut f32).wrapping_add(row0) as usize,
                 y4: (ys[3] as *mut f32).wrapping_add(row0) as usize,
+                q8: 0,
             };
             count += 1;
         }
@@ -1216,11 +1337,11 @@ impl Cpu {
         let want = if work < self.par_threshold { 1 } else { self.threads };
         let chunks = (want * self.chunks_per_thread).min(n_out).clamp(1, MAX_TASKS);
         if chunks == 1 {
-            let t = Task { kind: kind.id(), w, w2: 0, x, y, rows: n_out, k, aux: kind.aux(), x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 };
+            let t = Task { kind: kind.id(), w, w2: 0, x, y, rows: n_out, k, aux: kind.aux(), x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0, q8: 0 };
             unsafe { t.run() };
             return;
         }
-        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 }; MAX_TASKS];
+        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0, q8: 0 }; MAX_TASKS];
         let mut count = 0usize;
         for i in 0..chunks {
             let row0 = n_out * i / chunks;
@@ -1249,7 +1370,7 @@ impl Cpu {
                 aux: kind.aux(),
                 x2: 0,
                 y2: 0,
-                x3: 0, x4: 0, y3: 0, y4: 0,
+                x3: 0, x4: 0, y3: 0, y4: 0, q8: 0,
             };
             count += 1;
         }
@@ -1294,14 +1415,14 @@ impl Cpu {
                 aux: scheme.id() as u8,
                 x2: 0,
                 y2: 0,
-                x3: 0, x4: 0, y3: 0, y4: 0,
+                x3: 0, x4: 0, y3: 0, y4: 0, q8: 0,
             };
             unsafe { t.run() }
             return;
         }
         let bstride = k / 32 * block_bytes(base_dtype);
         let rstride = k / 32 * block_bytes(scheme.res());
-        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0 }; MAX_TASKS];
+        let mut tasks = [Task { kind: 0, w: 0, w2: 0, x: 0, y: 0, rows: 0, k: 0, aux: 0, x2: 0, y2: 0, x3: 0, x4: 0, y3: 0, y4: 0, q8: 0 }; MAX_TASKS];
         let mut count = 0usize;
         for i in 0..chunks {
             let row0 = n_out * i / chunks;
@@ -1320,7 +1441,7 @@ impl Cpu {
                 aux: scheme.id() as u8,
                 x2: 0,
                 y2: 0,
-                x3: 0, x4: 0, y3: 0, y4: 0,
+                x3: 0, x4: 0, y3: 0, y4: 0, q8: 0,
             };
             count += 1;
         }
